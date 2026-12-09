@@ -1,0 +1,20 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+src-tauri/target/
+*.log
+.DS_Store
+
+# Large prebuilt Windows sidecar binaries (distributed via GitHub Releases / fetch-sidecars.ps1)
+src-tauri/binaries/*.exe
+src-tauri/whisper/*.exe
+src-tauri/whisper/*.dll
+
+# Secrets, private keys, environment configs (NEVER commit)
+.env
+.env.*
+*.key
+*.pem
+*.pub
+*.pfx
+*.sig

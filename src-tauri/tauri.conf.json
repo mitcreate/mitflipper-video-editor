@@ -1,0 +1,73 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MitFlipper Video Editor",
+  "version": "0.1.0",
+  "identifier": "com.mitflipper.videoeditor",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "MitFlipper Video Editor",
+        "width": 1360,
+        "height": 860,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "additionalBrowserArgs": "--autoplay-policy=no-user-gesture-required"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": ["msi"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "externalBin": [
+      "binaries/ffmpeg",
+      "binaries/ffprobe"
+    ],
+    "resources": [
+      "fonts/*",
+      "whisper/*"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["vproj"],
+        "name": "MitFlipper Video Editor Project",
+        "description": "MitFlipper Video Editor Project File (.vproj)",
+        "role": "Editor"
+      }
+    ],
+    "windows": {
+      "wix": {
+        "template": "wix/per-user.wxs"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA0MTNGNDE2MENCQ0FFQkIKUldTN3Jyd01GdlFUQkJDTWRlVTVwYmZQZWluWWp6NTVLRmtqY0c1ak1rODgxb25saWp3VUdNSWQK",
+      "endpoints": [
+        "https://github.com/mitcreate/mitflipper-video-editor/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}

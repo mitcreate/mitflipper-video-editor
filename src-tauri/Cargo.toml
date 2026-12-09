@@ -1,0 +1,27 @@
+[package]
+name = "video-editor"
+version = "0.1.0"
+description = "MitFlipper Video Editor - Lightweight Windows Video Editor"
+edition = "2021"
+
+[lib]
+name = "video_editor_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-updater = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+sysinfo = "0.33"
+sha2 = "0.11"
+uuid = { version = "1", features = ["v4"] }
+dirs = "7"

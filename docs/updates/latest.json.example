@@ -1,0 +1,11 @@
+{
+  "version": "0.1.1",
+  "notes": "Bug fixes and performance improvements.",
+  "pub_date": "2026-12-15T10:00:00Z",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "PASTE_CONTENTS_OF_MitFlipper Video Editor_0.1.1_x64_en-US.msi.sig_HERE",
+      "url": "https://github.com/mitcreate/mitflipper-video-editor/releases/download/v0.1.1/MitFlipper%20Video%20Editor_0.1.1_x64_en-US.msi"
+    }
+  }
+}

@@ -1,0 +1,246 @@
+import {
+  Asset,
+  Clip,
+  generateId,
+  getClipTimelineDuration,
+  ProjectDocument,
+  Track,
+} from "./project";
+
+export const MIN_CLIP_TIMELINE_SEC = 1 / 60;
+const EPS = 1e-6;
+
+export interface SnapResult {
+  time: number;
+  snappedTo: number | null;
+}
+
+export function collectSnapPoints(
+  project: ProjectDocument,
+  playheadSec: number,
+  excludeClipIds: Set<string> = new Set()
+): number[] {
+  const points = new Set<number>([0, Math.max(0, playheadSec)]);
+  for (const m of project.markers ?? []) {
+    if (m.time >= 0) points.add(m.time);
+  }
+  for (const track of project.tracks) {
+    for (const clip of track.clips) {
+      if (excludeClipIds.has(clip.id)) continue;
+      points.add(clip.start);
+      points.add(clip.start + getClipTimelineDuration(clip));
+    }
+  }
+  return Array.from(points).sort((a, b) => a - b);
+}
+
+export function findSnapTarget(
+  rawTimeSec: number,
+  snapPoints: number[],
+  pxPerSec: number,
+  enabled: boolean,
+  thresholdPx = 8
+): SnapResult {
+  const clamped = Math.max(0, rawTimeSec);
+  if (!enabled || snapPoints.length === 0 || pxPerSec <= 0) {
+    return { time: clamped, snappedTo: null };
+  }
+  const maxDeltaSec = thresholdPx / pxPerSec;
+  let bestDist = maxDeltaSec;
+  let bestPoint: number | null = null;
+  for (const p of snapPoints) {
+    const d = Math.abs(clamped - p);
+    if (d <= bestDist) {
+      bestDist = d;
+      bestPoint = p;
+    }
+  }
+  return bestPoint !== null
+    ? { time: bestPoint, snappedTo: bestPoint }
+    : { time: clamped, snappedTo: null };
+}
+
+export function computeTrimmedClip(
+  clip: Clip,
+  edge: "left" | "right",
+  targetTimeSec: number,
+  asset?: Asset
+): Clip {
+  const speed = clip.speed > 0 ? clip.speed : 1;
+  const oldTimelineDur = getClipTimelineDuration(clip);
+  const oldEndSec = clip.start + oldTimelineDur;
+  const maxSourceOut =
+    asset && asset.type !== "image" && asset.duration > 0
+      ? asset.duration
+      : Number.POSITIVE_INFINITY;
+
+  if (edge === "left") {
+    // Anchor right edge (oldEndSec). Earliest allowed start is when clip.in == 0.
+    const earliestStart = Math.max(0, clip.start - clip.in / speed);
+    const latestStart = oldEndSec - MIN_CLIP_TIMELINE_SEC;
+    const clampedStart = Math.min(latestStart, Math.max(earliestStart, targetTimeSec));
+    const deltaTimeline = clampedStart - clip.start;
+    const nextIn = Math.max(0, clip.in + deltaTimeline * speed);
+    // Keep out locked to avoid floating point drift unless clamping hits zero
+    const nextOut = Math.max(nextIn + MIN_CLIP_TIMELINE_SEC * speed, clip.out);
+    return {
+      ...clip,
+      start: Number(clampedStart.toFixed(6)),
+      in: Number(nextIn.toFixed(6)),
+      out: Number(nextOut.toFixed(6)),
+    };
+  }
+
+  // Right edge: anchor clip.start & clip.in.
+  const minEnd = clip.start + MIN_CLIP_TIMELINE_SEC;
+  const maxEnd = Number.isFinite(maxSourceOut)
+    ? clip.start + Math.max(MIN_CLIP_TIMELINE_SEC, (maxSourceOut - clip.in) / speed)
+    : Number.POSITIVE_INFINITY;
+  const clampedEnd = Math.min(maxEnd, Math.max(minEnd, targetTimeSec));
+  const nextOut = Math.min(
+    maxSourceOut,
+    Math.max(clip.in + MIN_CLIP_TIMELINE_SEC * speed, clip.in + (clampedEnd - clip.start) * speed)
+  );
+  return {
+    ...clip,
+    out: Number(nextOut.toFixed(6)),
+  };
+}
+
+export function canSplitClipAt(clip: Clip, playheadSec: number): boolean {
+  const dur = getClipTimelineDuration(clip);
+  const end = clip.start + dur;
+  return (
+    playheadSec - clip.start >= MIN_CLIP_TIMELINE_SEC - EPS &&
+    end - playheadSec >= MIN_CLIP_TIMELINE_SEC - EPS
+  );
+}
+
+export function splitClipAt(clip: Clip, playheadSec: number): [Clip, Clip] | null {
+  if (!canSplitClipAt(clip, playheadSec)) {
+    return null;
+  }
+  const speed = clip.speed > 0 ? clip.speed : 1;
+  const sourceSplit = clip.in + (playheadSec - clip.start) * speed;
+  if (sourceSplit <= clip.in + EPS || sourceSplit >= clip.out - EPS) {
+    return null;
+  }
+
+  const left: Clip = {
+    ...structuredClone(clip),
+    out: Number(sourceSplit.toFixed(6)),
+  };
+  const right: Clip = {
+    ...structuredClone(clip),
+    id: generateId("clip"),
+    in: Number(sourceSplit.toFixed(6)),
+    start: Number(playheadSec.toFixed(6)),
+  };
+  return [left, right];
+}
+
+/**
+ * Deletes specified clip IDs on a single unlocked track and ripples subsequent clips
+ * leftwards without producing negative timestamps or corrupting overlapping clips.
+ */
+export function rippleDeleteOnTrack(track: Track, deleteIds: Set<string>): Track {
+  if (track.locked) return track;
+
+  const sorted = [...track.clips].sort((a, b) => a.start - b.start);
+  const removedIntervals = sorted
+    .filter((c) => deleteIds.has(c.id))
+    .map((c) => ({
+      start: c.start,
+      end: c.start + getClipTimelineDuration(c),
+    }));
+
+  if (removedIntervals.length === 0) return track;
+
+  // Merge overlapping removed intervals so double/overlapping removals shift cleanly
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const iv of removedIntervals) {
+    const last = merged[merged.length - 1];
+    if (last && iv.start <= last.end + EPS) {
+      last.end = Math.max(last.end, iv.end);
+    } else {
+      merged.push({ ...iv });
+    }
+  }
+
+  const remaining = sorted
+    .filter((c) => !deleteIds.has(c.id))
+    .map((c) => {
+      const origStart = c.start;
+      let shift = 0;
+      let floorStart = 0;
+
+      for (const iv of merged) {
+        const ivDur = iv.end - iv.start;
+        if (origStart >= iv.end - EPS) {
+          shift += ivDur;
+        } else if (origStart > iv.start + EPS && origStart < iv.end - EPS) {
+          // Partially overlapping clip starts inside deleted span: clamp to deleted start
+          const partial = origStart - iv.start;
+          shift += partial;
+          floorStart = Math.max(floorStart, iv.start - (shift - partial));
+        }
+      }
+
+      const nextStart = Math.max(floorStart, Math.max(0, origStart - shift));
+      return {
+        ...c,
+        start: Number(nextStart.toFixed(6)),
+      };
+    });
+
+  remaining.sort((a, b) => a.start - b.start);
+  return { ...track, clips: remaining };
+}
+
+export interface CopiedClipItem {
+  trackId: string;
+  trackKind: Track["kind"];
+  offsetStart: number;
+  clip: Clip;
+}
+
+export function buildClipboardFromSelection(
+  project: ProjectDocument,
+  selectedClipIds: Set<string>
+): CopiedClipItem[] {
+  const picked: Array<{ trackId: string; trackKind: Track["kind"]; clip: Clip }> = [];
+  let minStart = Number.POSITIVE_INFINITY;
+
+  for (const track of project.tracks) {
+    for (const clip of track.clips) {
+      if (selectedClipIds.has(clip.id)) {
+        picked.push({ trackId: track.id, trackKind: track.kind, clip });
+        if (clip.start < minStart) minStart = clip.start;
+      }
+    }
+  }
+
+  if (picked.length === 0) return [];
+  return picked.map((item) => ({
+    trackId: item.trackId,
+    trackKind: item.trackKind,
+    offsetStart: Number((item.clip.start - minStart).toFixed(6)),
+    clip: structuredClone(item.clip),
+  }));
+}
+
+export function findClipsAtPlayhead(
+  project: ProjectDocument,
+  playheadSec: number
+): Array<{ trackId: string; clip: Clip }> {
+  const hits: Array<{ trackId: string; clip: Clip }> = [];
+  for (const track of project.tracks) {
+    if (track.locked) continue;
+    for (const clip of track.clips) {
+      if (canSplitClipAt(clip, playheadSec)) {
+        hits.push({ trackId: track.id, clip });
+      }
+    }
+  }
+  return hits;
+}
