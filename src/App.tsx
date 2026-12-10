@@ -115,6 +115,7 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [shuttleRate, setShuttleRate] = useState(1);
   const [snapEnabled, setSnapEnabled] = useState(true);
+  const [followPlayhead, setFollowPlayhead] = useState(true);
   const [pxPerSec, setPxPerSec] = useState(32);
   const [binDrag, setBinDrag] = useState<BinDragPayload | null>(null);
   const [previewQuality, setPreviewQuality] = useState<PreviewQualityMode>("proxy");
@@ -634,6 +635,9 @@ export default function App() {
       } else if (key === "n") {
         e.preventDefault();
         setSnapEnabled((s) => !s);
+      } else if (key === "f") {
+        e.preventDefault();
+        setFollowPlayhead((f) => !f);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -988,6 +992,7 @@ export default function App() {
           selectedCount={selectedClipIds.size}
           hasClipboard={clipboard.length > 0}
           snapEnabled={snapEnabled}
+          followPlayhead={followPlayhead}
           pxPerSec={pxPerSec}
           shuttleRate={shuttleRate}
           isPlaying={isPlaying}
@@ -997,6 +1002,7 @@ export default function App() {
           onCopy={handleCopySelected}
           onPaste={handlePaste}
           onToggleSnap={() => setSnapEnabled((s) => !s)}
+          onToggleFollow={() => setFollowPlayhead((f) => !f)}
           onAddMarker={() => runCommand(new AddMarkerCommand(playheadSec))}
           onAddText={handleAddTextClip}
           onOpenVoiceOver={() => setRightTab("audio")}
@@ -1012,6 +1018,8 @@ export default function App() {
         <TimelineEditor
           project={project}
           playheadSec={playheadSec}
+          isPlaying={isPlaying}
+          followPlayhead={followPlayhead}
           selectedClipIds={selectedClipIds}
           snapEnabled={snapEnabled}
           pxPerSec={pxPerSec}

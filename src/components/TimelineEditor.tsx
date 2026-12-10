@@ -10,6 +10,7 @@ import {
 } from "../model/project";
 import {
   collectSnapPoints,
+  computeFollowScrollLeft,
   computeTrimmedClip,
   findSnapTarget,
 } from "../model/timelineOps";
@@ -70,6 +71,8 @@ export interface BinDragPayload {
 interface TimelineEditorProps {
   project: ProjectDocument;
   playheadSec: number;
+  isPlaying: boolean;
+  followPlayhead: boolean;
   selectedClipIds: Set<string>;
   snapEnabled: boolean;
   pxPerSec: number;
@@ -129,6 +132,8 @@ function formatRulerTick(sec: number): string {
 export function TimelineEditor({
   project,
   playheadSec,
+  isPlaying,
+  followPlayhead,
   selectedClipIds,
   snapEnabled,
   pxPerSec,
@@ -148,6 +153,9 @@ export function TimelineEditor({
 
   const [viewportSize, setViewportSize] = useState({ w: 900, h: RULER_H + TRACK_H * 4 });
   const [scrollLeft, setScrollLeft] = useState(0);
+  const scrollLeftRef = useRef(scrollLeft);
+  scrollLeftRef.current = scrollLeft;
+  const manualWheelZoomRef = useRef(false);
   const [cursorStyle, setCursorStyle] = useState("default");
   const [snapLineSec, setSnapLineSec] = useState<number | null>(null);
   const [renderTick, setRenderTick] = useState(0);
@@ -172,9 +180,35 @@ export function TimelineEditor({
 
   useEffect(() => {
     if (scrollLeft > maxScrollLeft) {
+      scrollLeftRef.current = maxScrollLeft;
       setScrollLeft(maxScrollLeft);
     }
   }, [maxScrollLeft, scrollLeft]);
+
+  // Keep the red timeline playhead inside the visible viewport during playback,
+  // external seeks/steps, and toolbar zoom changes.
+  useEffect(() => {
+    if (manualWheelZoomRef.current) {
+      manualWheelZoomRef.current = false;
+      return;
+    }
+    if (!followPlayhead) return;
+    if (dragRef.current) return;
+
+    const currentScroll = Math.min(maxScrollLeft, scrollLeftRef.current);
+    const nextScroll = computeFollowScrollLeft({
+      playheadSec,
+      pxPerSec,
+      scrollLeft: currentScroll,
+      viewportWidth: viewportSize.w,
+      maxScrollLeft,
+      isPlaying,
+    });
+    if (nextScroll !== scrollLeftRef.current) {
+      scrollLeftRef.current = nextScroll;
+      setScrollLeft(nextScroll);
+    }
+  }, [playheadSec, pxPerSec, isPlaying, followPlayhead, viewportSize.w, maxScrollLeft]);
 
   // Keep viewport sized to available container
   useEffect(() => {
@@ -995,13 +1029,18 @@ export function TimelineEditor({
       const anchorSec = timeFromX(localX);
       const factor = e.deltaY < 0 ? 1.2 : 0.82;
       const nextPx = Math.min(200, Math.max(0.5, Number((pxPerSec * factor).toFixed(2))));
+      manualWheelZoomRef.current = true;
       onZoomChange(nextPx, anchorSec);
-      setScrollLeft(Math.max(0, anchorSec * nextPx - localX));
+      const nextLeft = Math.max(0, anchorSec * nextPx - localX);
+      scrollLeftRef.current = nextLeft;
+      setScrollLeft(nextLeft);
       return;
     }
 
     const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-    setScrollLeft((prev) => Math.min(maxScrollLeft, Math.max(0, prev + delta)));
+    const clamped = Math.min(maxScrollLeft, Math.max(0, scrollLeftRef.current + delta));
+    scrollLeftRef.current = clamped;
+    setScrollLeft(clamped);
   };
 
   return (
@@ -1097,7 +1136,11 @@ export function TimelineEditor({
           max={Math.max(1, maxScrollLeft)}
           value={Math.min(maxScrollLeft, scrollLeft)}
           disabled={maxScrollLeft <= 0}
-          onChange={(e) => setScrollLeft(Number(e.target.value))}
+          onChange={(e) => {
+            const val = Number(e.target.value);
+            scrollLeftRef.current = val;
+            setScrollLeft(val);
+          }}
           className="flex-1 mx-2 h-1.5 accent-zinc-500 cursor-pointer"
         />
       </div>

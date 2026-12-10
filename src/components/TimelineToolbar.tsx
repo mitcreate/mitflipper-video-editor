@@ -2,6 +2,7 @@ import {
   BookmarkPlus,
   ClipboardCopy,
   ClipboardPaste,
+  Crosshair,
   Magnet,
   Mic,
   Scissors,
@@ -18,6 +19,7 @@ interface TimelineToolbarProps {
   selectedCount: number;
   hasClipboard: boolean;
   snapEnabled: boolean;
+  followPlayhead: boolean;
   pxPerSec: number;
   shuttleRate: number;
   isPlaying: boolean;
@@ -27,6 +29,7 @@ interface TimelineToolbarProps {
   onCopy: () => void;
   onPaste: () => void;
   onToggleSnap: () => void;
+  onToggleFollow: () => void;
   onAddMarker: () => void;
   onAddText: () => void;
   onOpenVoiceOver: () => void;
@@ -50,6 +53,7 @@ export function TimelineToolbar({
   selectedCount,
   hasClipboard,
   snapEnabled,
+  followPlayhead,
   pxPerSec,
   shuttleRate,
   isPlaying,
@@ -59,6 +63,7 @@ export function TimelineToolbar({
   onCopy,
   onPaste,
   onToggleSnap,
+  onToggleFollow,
   onAddMarker,
   onAddText,
   onOpenVoiceOver,
@@ -131,6 +136,19 @@ export function TimelineToolbar({
         >
           <Magnet className="w-3.5 h-3.5" />
           Snap
+        </button>
+
+        <button
+          onClick={onToggleFollow}
+          title="Auto-Follow Playhead (F)"
+          className={`flex items-center gap-1 px-2 py-1 rounded border ${
+            followPlayhead
+              ? "bg-cyan-950/70 border-cyan-700 text-cyan-200"
+              : "bg-zinc-800 border-zinc-700 text-zinc-400"
+          }`}
+        >
+          <Crosshair className="w-3.5 h-3.5" />
+          Follow
         </button>
 
         <button

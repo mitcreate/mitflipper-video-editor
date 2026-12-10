@@ -244,3 +244,55 @@ export function findClipsAtPlayhead(
   }
   return hits;
 }
+
+export interface FollowScrollParams {
+  playheadSec: number;
+  pxPerSec: number;
+  scrollLeft: number;
+  viewportWidth: number;
+  maxScrollLeft: number;
+  isPlaying: boolean;
+}
+
+/**
+ * Keeps the red timeline playhead visible within the canvas viewport.
+ * During active playback it triggers early lookahead paging (~15% left anchor when
+ * advancing past the right margin, or ~85% when shuttling backwards) so the cursor
+ * never runs off-screen. When paused, it only scrolls if the cursor falls outside
+ * the visible viewport (e.g. external seek, preview scrub, arrow step, or zoom).
+ */
+export function computeFollowScrollLeft({
+  playheadSec,
+  pxPerSec,
+  scrollLeft,
+  viewportWidth,
+  maxScrollLeft,
+  isPlaying,
+}: FollowScrollParams): number {
+  if (maxScrollLeft <= 0 || viewportWidth <= 0 || pxPerSec <= 0) {
+    return 0;
+  }
+
+  const playheadPx = Math.max(0, playheadSec) * pxPerSec;
+  const relX = playheadPx - scrollLeft;
+  const rightThreshold = isPlaying
+    ? viewportWidth - Math.min(48, Math.max(16, viewportWidth * 0.08))
+    : viewportWidth - 6;
+  const leftThreshold = isPlaying
+    ? Math.min(24, Math.max(8, viewportWidth * 0.03))
+    : 6;
+
+  if (relX > rightThreshold) {
+    const target = playheadPx - viewportWidth * 0.15;
+    return Math.min(maxScrollLeft, Math.max(0, Math.round(target)));
+  }
+
+  if (relX < leftThreshold && scrollLeft > 0) {
+    const isFarOffscreenLeft = relX < -viewportWidth * 0.15;
+    const anchorRatio = isFarOffscreenLeft || !isPlaying ? 0.2 : 0.85;
+    const target = playheadPx - viewportWidth * anchorRatio;
+    return Math.min(maxScrollLeft, Math.max(0, Math.round(target)));
+  }
+
+  return scrollLeft;
+}

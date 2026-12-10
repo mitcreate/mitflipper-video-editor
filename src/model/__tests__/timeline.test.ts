@@ -22,6 +22,7 @@ import {
 import {
   buildClipboardFromSelection,
   collectSnapPoints,
+  computeFollowScrollLeft,
   computeTrimmedClip,
   findSnapTarget,
   MIN_CLIP_TIMELINE_SEC,
@@ -237,5 +238,66 @@ describe("Phase 1b timeline trim, split, ripple, and edge cases", () => {
 
     const elapsedMs = performance.now() - t0;
     expect(elapsedMs).toBeLessThan(250);
+  });
+
+  it("pages horizontal timeline scroll so playhead stays visible during playback and seeks", () => {
+    // Viewport = 1000px, pxPerSec = 25 (40s per page), total scroll range = 10000px
+    // While cursor stays comfortably inside viewport during playback, scrollLeft stays unchanged
+    expect(
+      computeFollowScrollLeft({
+        playheadSec: 20,
+        pxPerSec: 25,
+        scrollLeft: 0,
+        viewportWidth: 1000,
+        maxScrollLeft: 10000,
+        isPlaying: true,
+      })
+    ).toBe(0);
+
+    // Once cursor enters right lookahead margin (> 952px -> t=38.5s -> 962.5px), pages to ~15% left margin
+    const pagedForward = computeFollowScrollLeft({
+      playheadSec: 38.5,
+      pxPerSec: 25,
+      scrollLeft: 0,
+      viewportWidth: 1000,
+      maxScrollLeft: 10000,
+      isPlaying: true,
+    });
+    expect(pagedForward).toBe(813); // 962.5 - 150 rounded
+    expect(38.5 * 25 - pagedForward).toBeCloseTo(149.5, 1);
+
+    // Shuttling backwards past left margin (t=32.5s -> 812.5px while scrollLeft=813) pages left to ~85%
+    const pagedBackward = computeFollowScrollLeft({
+      playheadSec: 32.5,
+      pxPerSec: 25,
+      scrollLeft: 813,
+      viewportWidth: 1000,
+      maxScrollLeft: 10000,
+      isPlaying: true,
+    });
+    expect(pagedBackward).toBe(0); // 812.5 - 850 clamped to 0
+
+    // When paused: clicking inside viewport (x = 980 of 1000) does NOT jump,
+    // but stepping/seeking off-screen (x = 1250 -> t=50s) brings playhead into view
+    expect(
+      computeFollowScrollLeft({
+        playheadSec: 39.2, // 980px inside 1000px
+        pxPerSec: 25,
+        scrollLeft: 0,
+        viewportWidth: 1000,
+        maxScrollLeft: 10000,
+        isPlaying: false,
+      })
+    ).toBe(0);
+
+    const jumpedOffscreen = computeFollowScrollLeft({
+      playheadSec: 50, // 1250px > 1000px
+      pxPerSec: 25,
+      scrollLeft: 0,
+      viewportWidth: 1000,
+      maxScrollLeft: 10000,
+      isPlaying: false,
+    });
+    expect(jumpedOffscreen).toBe(1100);
   });
 });
