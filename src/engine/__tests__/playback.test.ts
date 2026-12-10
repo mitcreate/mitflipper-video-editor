@@ -8,6 +8,11 @@ import {
   resolveActiveTextLayers,
   resolveActiveVideoLayers,
 } from "../timelinePlayback";
+import {
+  computeStreamSyncPlan,
+  shouldActivateStreamingClip,
+  shouldSeekStreamElement,
+} from "../audioEngine";
 import { computeClipFadeFactor } from "../textRenderer";
 import {
   BoundedRangeSliceCache,
@@ -213,5 +218,45 @@ describe("Phase 1c WebCodecs playback helpers", () => {
     expect(computeTrackDuckingMultiplier(proj, "a1", 1.0)).toBe(1);
     expect(computeTrackDuckingMultiplier(proj, "a1", 5.0)).toBeCloseTo(Math.pow(10, -12 / 20), 4);
     expect(computeTrackDuckingMultiplier(proj, "a2", 5.0)).toBe(1);
+  });
+
+  it("activates streaming audio cleanly across split clips and ripple-deleted cuts", () => {
+    // Adjacent split clips: clip1 [0..187.6], clip2 [187.6..249.3]
+    // Lookahead at 186.8s must NOT activate clip2 prematurely (previously caused mute after cut)
+    expect(shouldActivateStreamingClip(187.6, 249.3, 186.8)).toBe(false);
+    expect(shouldActivateStreamingClip(0, 187.6, 186.8)).toBe(true);
+
+    // As playhead crosses into clip2 (187.6..249.3), clip2 activates immediately
+    expect(shouldActivateStreamingClip(0, 187.6, 187.62)).toBe(false);
+    expect(shouldActivateStreamingClip(187.6, 249.3, 187.62)).toBe(true);
+
+    // Contiguous split does not re-seek when currentTime is already synchronized
+    expect(shouldSeekStreamElement(187.6, 187.62)).toBe(false);
+    // Ripple-deleted cut (in jumped from 180s to 210s) triggers seek cleanly
+    expect(shouldSeekStreamElement(180.02, 210.02)).toBe(true);
+
+    // During post-seek cooldown window, small seek latency drift uses rate catchup (no seek loop)
+    expect(
+      computeStreamSyncPlan({
+        currentSrcSec: 6.5,
+        targetSrcSec: 6.88,
+        baseRate: 1,
+        clipChanged: false,
+        nowMs: 1200,
+        seekCooldownUntilMs: 2000,
+      })
+    ).toEqual({ shouldSeek: false, playbackRate: 1.12 });
+
+    // On a clip cut boundary, non-contiguous cut triggers exactly one hard seek
+    expect(
+      computeStreamSyncPlan({
+        currentSrcSec: 5.5,
+        targetSrcSec: 6.5,
+        baseRate: 1,
+        clipChanged: true,
+        nowMs: 1200,
+        seekCooldownUntilMs: 2000,
+      })
+    ).toEqual({ shouldSeek: true, playbackRate: 1 });
   });
 });

@@ -168,9 +168,8 @@ class VideoDecoderSlot {
     }
   }
 
-  public releaseDecoder(): void {
+  public releaseWebCodecsOnly(): void {
     this.generation++;
-    this.pauseHtmlVideo();
     this.clearDecodedFrames();
     this.configKey = "";
     this.activeUrl = "";
@@ -187,6 +186,11 @@ class VideoDecoderSlot {
       }
       this.decoder = null;
     }
+  }
+
+  public releaseDecoder(): void {
+    this.pauseHtmlVideo();
+    this.releaseWebCodecsOnly();
   }
 
   public releaseAll(): void {
@@ -864,7 +868,7 @@ export class VideoCompositorEngine {
 
     // Native hardware <video> path for WebM (VP8/VP9/AV1), MOV, or non-indexed MP4
     // so 1080p clips play immediately after import at 30+ fps with no proxy wait.
-    slot.releaseDecoder();
+    slot.releaseWebCodecsOnly();
     const htmlVid = await slot.getHtmlVideoDrawable(
       url,
       layer.sourceTimeSec,

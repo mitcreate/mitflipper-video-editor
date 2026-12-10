@@ -35,19 +35,78 @@ interface ClipAudioCursor {
 }
 
 interface StreamAudioEntry {
+  poolKey: string;
   url: string;
   el: HTMLAudioElement;
   source: MediaElementAudioSourceNode;
   clipGain: GainNode;
   connectedTrackId: string | null;
+  activeClipId: string | null;
+  shouldBePlaying: boolean;
+  pendingSeekSrc: number | null;
+  seekInFlight: boolean;
+  seekCooldownUntilMs: number;
 }
 
-interface ActiveStreamPlay {
-  clipKey: string;
+interface DesiredStreamTarget {
+  poolKey: string;
   trackId: string;
+  trackGain: GainNode;
   clip: Clip;
-  entry: StreamAudioEntry;
-  endTimelineSec: number;
+  expectedSrcSec: number;
+  effRate: number;
+  volume: number;
+}
+
+/**
+ * Streaming HTMLAudio elements play in real time so they should activate only once
+ * the timeline playhead reaches the clip span (not prematurely during lookahead).
+ */
+export function shouldActivateStreamingClip(
+  clipStart: number,
+  clipEnd: number,
+  nowT: number
+): boolean {
+  return nowT >= clipStart - 0.04 && nowT < clipEnd - 0.01;
+}
+
+export function shouldSeekStreamElement(
+  currentSrcSec: number,
+  targetSrcSec: number,
+  thresholdSec = 0.28
+): boolean {
+  return Math.abs(currentSrcSec - targetSrcSec) > thresholdSec;
+}
+
+/**
+ * Decides whether a streaming audio element should issue a hard seek (at cut
+ * boundaries or large >1s jumps outside the settle cooldown) or gently nudge
+ * playbackRate to eliminate seek latency drift without re-triggering seek loops.
+ */
+export function computeStreamSyncPlan(params: {
+  currentSrcSec: number;
+  targetSrcSec: number;
+  baseRate: number;
+  clipChanged: boolean;
+  nowMs: number;
+  seekCooldownUntilMs: number;
+}): { shouldSeek: boolean; playbackRate: number } {
+  const drift = params.targetSrcSec - params.currentSrcSec;
+  const absDrift = Math.abs(drift);
+  const hardThreshold = params.clipChanged ? 0.28 : 1.0;
+  const canSeek = params.clipChanged || params.nowMs >= params.seekCooldownUntilMs;
+
+  if (canSeek && absDrift > hardThreshold) {
+    return { shouldSeek: true, playbackRate: params.baseRate };
+  }
+
+  let adjusted = params.baseRate;
+  if (drift > 0.14) {
+    adjusted = Math.min(4, params.baseRate * 1.12);
+  } else if (drift < -0.14) {
+    adjusted = Math.max(0.25, params.baseRate * 0.9);
+  }
+  return { shouldSeek: false, playbackRate: adjusted };
 }
 
 function getPlayableUrlKey(asset: Asset, quality: PreviewQualityMode): {
@@ -277,7 +336,6 @@ export class AudioPlaybackEngine {
   private activeNodes = new Set<ScheduledAudioNode>();
   private audioBufferCache = new Map<string, Promise<AudioBuffer | null>>();
   private streamPool = new Map<string, StreamAudioEntry>();
-  private activeStreams = new Map<string, ActiveStreamPlay>();
 
   private playing = false;
   private playbackRate = 1;
@@ -412,14 +470,18 @@ export class AudioPlaybackEngine {
       }
     }
     this.activeNodes.clear();
-    for (const st of this.activeStreams.values()) {
+    for (const entry of this.streamPool.values()) {
+      entry.shouldBePlaying = false;
+      entry.pendingSeekSrc = null;
+      entry.activeClipId = null;
       try {
-        st.entry.el.pause();
+        if (!entry.el.paused) {
+          entry.el.pause();
+        }
       } catch {
         // ignore pause errors
       }
     }
-    this.activeStreams.clear();
     this.clipCursors.clear();
   }
 
@@ -454,7 +516,7 @@ export class AudioPlaybackEngine {
         if (this.playing) {
           void this.scheduleLookahead(this.playGeneration);
         }
-      }, 220);
+      }, 60);
     }
   }
 
@@ -527,24 +589,9 @@ export class AudioPlaybackEngine {
       const projDur = getProjectDuration(project);
       if (nowT >= projDur && projDur > 0) return;
 
-      // Maintain active streaming audio elements (fades, volume, clip end boundary)
-      const ctxNow = this.ensureContext().currentTime;
-      for (const [k, st] of this.activeStreams.entries()) {
-        if (nowT >= st.endTimelineSec || nowT < st.clip.start - 0.1) {
-          try {
-            st.entry.el.pause();
-          } catch {
-            // ignore
-          }
-          this.activeStreams.delete(k);
-        } else {
-          const g = Math.max(0, evaluateAnimatedVolume(st.clip, nowT)) * computeClipFadeFactor(st.clip, nowT);
-          st.entry.clipGain.gain.setTargetAtTime(g, ctxNow, 0.03);
-        }
-      }
-
       const horizonT = nowT + 1.15 * Math.max(1, this.playbackRate);
       const assetsById = new Map(project.assets.map((a) => [a.id, a]));
+      const desiredStreams = new Map<string, DesiredStreamTarget>();
 
       for (const track of project.tracks) {
         if (track.muted) continue;
@@ -572,14 +619,12 @@ export class AudioPlaybackEngine {
 
           const winStartT = Math.max(clip.start, cursor.nextTimelineSec);
           const winEndT = Math.min(clipEnd, horizonT);
-          if (winEndT <= winStartT + 0.01) continue;
-
-          // Pitch-preserved speed change, denoise, or reverse audio uses cached FFmpeg processed WAV
           const needsFxWav =
             Boolean(clip.reversed) ||
             Math.abs(clip.speed - 1) > 0.01 ||
             Boolean(clip.denoise);
           if (needsFxWav) {
+            if (winEndT <= winStartT + 0.01) continue;
             if (cursor.nextTimelineSec > winStartT + 0.01) continue;
             try {
               const fxPath = await prepareSpeedReverseAudio(
@@ -636,6 +681,7 @@ export class AudioPlaybackEngine {
           if (gen !== this.playGeneration || !this.playing) return;
 
           if (mp4Idx && mp4Idx.audio) {
+            if (winEndT <= winStartT + 0.01) continue;
             const src0 = clip.in + (winStartT - clip.start) * clip.speed;
             const src1 = Math.min(clip.out, clip.in + (sliceEndT - clip.start) * clip.speed);
             if (src1 <= src0 + 0.005) {
@@ -657,38 +703,33 @@ export class AudioPlaybackEngine {
               cursor.nextTimelineSec = sliceEndT;
             }
           } else if (asset.type === "video") {
-            // Non-MP4 video (e.g. WebM Opus/Vorbis before or without proxy):
-            // stream via HTMLAudioElement + MediaElementAudioSourceNode in ~2 MB RAM (<50ms start)
-            // instead of fetching all 130+ MB into AudioContext.decodeAudioData!
-            const srcOffset = Math.max(0, clip.in + (winStartT - clip.start) * clip.speed);
-            if (!this.activeStreams.has(clipKey)) {
-              const entry = this.getOrCreateStreamEntry(clipKey, url, track.id, trackGain);
-              if (entry) {
-                const effRate = Math.max(0.25, Math.min(4, clip.speed * this.playbackRate));
-                entry.el.playbackRate = effRate;
-                (entry.el as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
-                const vol = Math.max(0, evaluateAnimatedVolume(clip, winStartT)) * computeClipFadeFactor(clip, winStartT);
-                entry.clipGain.gain.setValueAtTime(vol, this.ensureContext().currentTime);
-                if (Math.abs(entry.el.currentTime - srcOffset) > 0.18) {
-                  try {
-                    entry.el.currentTime = srcOffset;
-                  } catch {
-                    // ignore seek while loading
-                  }
-                }
-                void entry.el.play().catch(() => {});
-                this.activeStreams.set(clipKey, {
-                  clipKey,
-                  trackId: track.id,
-                  clip,
-                  entry,
-                  endTimelineSec: clipEnd,
-                });
-              }
+            // Stream non-MP4 video audio (e.g. WebM Opus/Vorbis) via shared per-track HTMLAudioElement.
+            // Reusing the pool key per (trackId, url) keeps split cuts gapless and avoids false pauses.
+            const poolKey = `${track.id}::${url}`;
+            const entry = this.getOrCreateStreamEntry(poolKey, url, track.id, trackGain);
+            if (entry && shouldActivateStreamingClip(clip.start, clipEnd, nowT)) {
+              const liveNow = this.getMasterTimelineTime();
+              const expectedSrcSec = Math.max(
+                0,
+                Math.min(clip.out, clip.in + Math.max(0, liveNow - clip.start) * clip.speed)
+              );
+              const effRate = Math.max(0.25, Math.min(4, clip.speed * this.playbackRate));
+              const volume =
+                Math.max(0, evaluateAnimatedVolume(clip, liveNow)) *
+                computeClipFadeFactor(clip, liveNow);
+              desiredStreams.set(poolKey, {
+                poolKey,
+                trackId: track.id,
+                trackGain,
+                clip,
+                expectedSrcSec,
+                effRate,
+                volume,
+              });
             }
-            cursor.nextTimelineSec = clipEnd;
           } else {
             // Audio-only file (.mp3, .wav, .ogg, .flac): schedule bounded AudioBuffer once
+            if (winEndT <= winStartT + 0.01) continue;
             if (cursor.nextTimelineSec > winStartT + 0.01) continue;
             const fullBuf = await this.getFullDecodedAudioBuffer(url);
             if (gen !== this.playGeneration || !this.playing) return;
@@ -711,6 +752,8 @@ export class AudioPlaybackEngine {
           }
         }
       }
+
+      this.syncActiveStreamElements(desiredStreams);
     } finally {
       this.schedulingBusy = false;
     }
@@ -878,14 +921,95 @@ export class AudioPlaybackEngine {
     source.start(startWhen, offset, dur);
   }
 
+  private issueStreamSeek(entry: StreamAudioEntry, targetSrcSec: number): void {
+    entry.seekInFlight = true;
+    const onSeeked = () => {
+      entry.seekInFlight = false;
+      entry.seekCooldownUntilMs = performance.now() + 1400;
+      if (entry.shouldBePlaying && entry.el.paused) {
+        void entry.el.play().catch(() => {});
+      }
+    };
+    entry.el.addEventListener("seeked", onSeeked, { once: true });
+    window.setTimeout(() => {
+      if (entry.seekInFlight && !entry.el.seeking) {
+        entry.seekInFlight = false;
+      }
+    }, 2500);
+    try {
+      entry.el.currentTime = targetSrcSec;
+    } catch {
+      entry.seekInFlight = false;
+    }
+  }
+
+  private syncActiveStreamElements(desiredStreams: Map<string, DesiredStreamTarget>): void {
+    const ctx = this.ensureContext();
+    const nowMs = performance.now();
+    for (const entry of this.streamPool.values()) {
+      const target = desiredStreams.get(entry.poolKey);
+      if (!target) {
+        entry.shouldBePlaying = false;
+        entry.pendingSeekSrc = null;
+        entry.activeClipId = null;
+        if (!entry.el.paused) {
+          try {
+            entry.el.pause();
+          } catch {
+            // ignore
+          }
+        }
+        continue;
+      }
+
+      if (entry.connectedTrackId !== target.trackId) {
+        try {
+          entry.clipGain.disconnect();
+        } catch {
+          // ignore
+        }
+        entry.clipGain.connect(target.trackGain);
+        entry.connectedTrackId = target.trackId;
+      }
+
+      const clipChanged = entry.activeClipId !== target.clip.id;
+      entry.activeClipId = target.clip.id;
+      entry.shouldBePlaying = true;
+      (entry.el as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
+      entry.clipGain.gain.setTargetAtTime(target.volume, ctx.currentTime, 0.015);
+
+      if (entry.el.readyState === 0) {
+        entry.pendingSeekSrc = target.expectedSrcSec;
+      } else if (!entry.el.seeking && !entry.seekInFlight) {
+        const plan = computeStreamSyncPlan({
+          currentSrcSec: entry.el.currentTime,
+          targetSrcSec: target.expectedSrcSec,
+          baseRate: target.effRate,
+          clipChanged,
+          nowMs,
+          seekCooldownUntilMs: entry.seekCooldownUntilMs,
+        });
+        if (Math.abs(entry.el.playbackRate - plan.playbackRate) > 0.01) {
+          entry.el.playbackRate = plan.playbackRate;
+        }
+        if (plan.shouldSeek) {
+          this.issueStreamSeek(entry, target.expectedSrcSec);
+        }
+      }
+
+      if (entry.el.paused && entry.el.readyState >= 1 && !entry.el.seeking) {
+        void entry.el.play().catch(() => {});
+      }
+    }
+  }
+
   private getOrCreateStreamEntry(
-    clipKey: string,
+    poolKey: string,
     url: string,
     trackId: string,
     trackGain: GainNode
   ): StreamAudioEntry | null {
     if (typeof Audio === "undefined") return null;
-    const poolKey = `${clipKey}::${url}`;
     const ctx = this.ensureContext();
     let entry = this.streamPool.get(poolKey);
     if (!entry) {
@@ -896,7 +1020,35 @@ export class AudioPlaybackEngine {
       const source = ctx.createMediaElementSource(el);
       const clipGain = ctx.createGain();
       source.connect(clipGain);
-      entry = { url, el, source, clipGain, connectedTrackId: null };
+      const created: StreamAudioEntry = {
+        poolKey,
+        url,
+        el,
+        source,
+        clipGain,
+        connectedTrackId: null,
+        activeClipId: null,
+        shouldBePlaying: false,
+        pendingSeekSrc: null,
+        seekInFlight: false,
+        seekCooldownUntilMs: 0,
+      };
+      el.addEventListener("loadedmetadata", () => {
+        if (created.pendingSeekSrc !== null) {
+          const dst = created.pendingSeekSrc;
+          created.pendingSeekSrc = null;
+          this.issueStreamSeek(created, dst);
+        }
+        if (created.shouldBePlaying && el.paused && !el.seeking) {
+          void el.play().catch(() => {});
+        }
+      });
+      el.addEventListener("canplay", () => {
+        if (created.shouldBePlaying && el.paused && !el.seeking) {
+          void el.play().catch(() => {});
+        }
+      });
+      entry = created;
       this.streamPool.set(poolKey, entry);
       while (this.streamPool.size > 4) {
         const oldestKey = this.streamPool.keys().next().value;
@@ -904,6 +1056,7 @@ export class AudioPlaybackEngine {
         const old = this.streamPool.get(oldestKey);
         this.streamPool.delete(oldestKey);
         if (old) {
+          old.shouldBePlaying = false;
           try {
             old.el.pause();
             old.el.removeAttribute("src");
