@@ -21,12 +21,17 @@ import {
   defaultClipTransform,
   defaultTextOverlayData,
   generateId,
+  getClipTimelineDuration,
 } from "./project";
 import { sortAndNormalizeCaptions } from "./srt";
 import { instantiateTemplateOnProject, ReelTemplate } from "./templates";
 import {
+  clampNonOverlappingClipStart,
+  clampTrimTimeToNeighbors,
   computeTrimmedClip,
   CopiedClipItem,
+  findNonOverlappingInsertStart,
+  resolveTrackClipsNonOverlapping,
   rippleDeleteOnTrack,
   splitClipAt,
 } from "./timelineOps";
@@ -315,7 +320,13 @@ export class AddClipCommand implements EditorCommand {
   execute(project: ProjectDocument): ProjectDocument {
     const track = project.tracks.find((t) => t.id === this.trackId);
     if (track) {
-      track.clips.push(structuredClone(this.clip));
+      const item = structuredClone(this.clip);
+      item.start = findNonOverlappingInsertStart(
+        track.clips,
+        item.start,
+        getClipTimelineDuration(item)
+      );
+      track.clips.push(item);
       track.clips.sort((a, b) => a.start - b.start);
     }
     return project;
@@ -336,7 +347,7 @@ export class UpdateClipCommand implements EditorCommand {
   public readonly timestamp = Date.now();
   private readonly clipId: string;
   private readonly patch: Partial<Clip>;
-  private prevClip: Clip | null = null;
+  private prevTrackClips: Clip[] | null = null;
   private trackId: string | null = null;
 
   constructor(clipId: string, patch: Partial<Clip>, label = "Edit clip properties") {
@@ -350,7 +361,7 @@ export class UpdateClipCommand implements EditorCommand {
       const idx = track.clips.findIndex((c) => c.id === this.clipId);
       if (idx >= 0) {
         this.trackId = track.id;
-        this.prevClip = structuredClone(track.clips[idx]);
+        this.prevTrackClips = structuredClone(track.clips);
         track.clips[idx] = {
           ...track.clips[idx],
           ...this.patch,
@@ -359,6 +370,17 @@ export class UpdateClipCommand implements EditorCommand {
             ...(this.patch.transform ?? {}),
           },
         };
+        if (
+          this.patch.speed !== undefined ||
+          this.patch.in !== undefined ||
+          this.patch.out !== undefined ||
+          this.patch.start !== undefined
+        ) {
+          track.clips = resolveTrackClipsNonOverlapping(
+            track.clips,
+            new Set([this.clipId])
+          );
+        }
         break;
       }
     }
@@ -366,13 +388,10 @@ export class UpdateClipCommand implements EditorCommand {
   }
 
   undo(project: ProjectDocument): ProjectDocument {
-    if (this.trackId && this.prevClip) {
+    if (this.trackId && this.prevTrackClips) {
       const track = project.tracks.find((t) => t.id === this.trackId);
       if (track) {
-        const idx = track.clips.findIndex((c) => c.id === this.clipId);
-        if (idx >= 0) {
-          track.clips[idx] = structuredClone(this.prevClip);
-        }
+        track.clips = structuredClone(this.prevTrackClips);
       }
     }
     return project;
@@ -426,10 +445,12 @@ export class MoveClipsCommand implements EditorCommand {
   public readonly label: string;
   public readonly timestamp = Date.now();
   private readonly updates: ClipPlacementUpdate[];
+  private readonly allowOverlap: boolean;
   private prevTracks: Track[] | null = null;
 
-  constructor(updates: ClipPlacementUpdate[]) {
+  constructor(updates: ClipPlacementUpdate[], allowOverlap = false) {
     this.updates = structuredClone(updates);
+    this.allowOverlap = allowOverlap;
     this.label =
       updates.length === 1 ? "Move clip" : `Move ${updates.length} clips`;
   }
@@ -455,10 +476,19 @@ export class MoveClipsCommand implements EditorCommand {
         continue;
       }
       info.srcTrack.clips = info.srcTrack.clips.filter((c) => c.id !== clipId);
+      const desiredStart = Math.max(0, Number(upd.newStart.toFixed(6)));
+      const finalStart = this.allowOverlap
+        ? desiredStart
+        : clampNonOverlappingClipStart(
+            targetTrack.clips,
+            desiredStart,
+            getClipTimelineDuration(info.clip)
+          );
       targetTrack.clips.push({
         ...info.clip,
-        start: Math.max(0, Number(upd.newStart.toFixed(6))),
+        start: finalStart,
       });
+      targetTrack.clips.sort((a, b) => a.start - b.start);
     }
 
     for (const track of project.tracks) {
@@ -482,12 +512,19 @@ export class TrimClipCommand implements EditorCommand {
   private readonly clipId: string;
   private readonly edge: "left" | "right";
   private readonly targetTimeSec: number;
+  private readonly allowOverlap: boolean;
   private prevTracks: Track[] | null = null;
 
-  constructor(clipId: string, edge: "left" | "right", targetTimeSec: number) {
+  constructor(
+    clipId: string,
+    edge: "left" | "right",
+    targetTimeSec: number,
+    allowOverlap = false
+  ) {
     this.clipId = clipId;
     this.edge = edge;
     this.targetTimeSec = targetTimeSec;
+    this.allowOverlap = allowOverlap;
     this.label = `Trim clip (${edge})`;
   }
 
@@ -499,10 +536,18 @@ export class TrimClipCommand implements EditorCommand {
       const idx = track.clips.findIndex((c) => c.id === this.clipId);
       if (idx >= 0) {
         const c = track.clips[idx];
+        const safeTime = this.allowOverlap
+          ? this.targetTimeSec
+          : clampTrimTimeToNeighbors(
+              track.clips,
+              this.clipId,
+              this.edge,
+              this.targetTimeSec
+            );
         track.clips[idx] = computeTrimmedClip(
           c,
           this.edge,
-          this.targetTimeSec,
+          safeTime,
           assetMap.get(c.assetId)
         );
         track.clips.sort((a, b) => a.start - b.start);
@@ -555,8 +600,10 @@ export class SplitClipsCommand implements EditorCommand {
           nextClips.push(clip);
         }
       }
-      nextClips.sort((a, b) => a.start - b.start);
-      track.clips = nextClips;
+      track.clips = resolveTrackClipsNonOverlapping(
+        nextClips,
+        new Set(this.createdRightIds)
+      );
     }
     return project;
   }
@@ -659,10 +706,16 @@ export class PasteClipsCommand implements EditorCommand {
       }
       if (!track) continue;
 
+      const dur = getClipTimelineDuration(item.clip);
+      const safeStart = findNonOverlappingInsertStart(
+        track.clips,
+        this.playheadSec + item.offsetStart,
+        dur
+      );
       const newClip: Clip = {
         ...structuredClone(item.clip),
         id: generateId("clip"),
-        start: Number((this.playheadSec + item.offsetStart).toFixed(6)),
+        start: safeStart,
       };
       this.createdIds.push(newClip.id);
       track.clips.push(newClip);
@@ -707,12 +760,17 @@ export class DropAssetClipCommand implements EditorCommand {
     const dur = this.asset.duration > 0 ? this.asset.duration : 5;
     const clipId = generateId("clip");
     this.createdClipId = clipId;
+    const safeStart = findNonOverlappingInsertStart(
+      track.clips,
+      this.startSec,
+      dur
+    );
     track.clips.push({
       id: clipId,
       assetId: this.asset.id,
       in: 0,
       out: dur,
-      start: Number(this.startSec.toFixed(6)),
+      start: safeStart,
       speed: 1,
       volume: 1,
       transform: defaultClipTransform(),
@@ -833,6 +891,160 @@ export class RemoveMarkerCommand implements EditorCommand {
   }
 }
 
+export class UpdateMarkerCommand implements EditorCommand {
+  public readonly id = generateId("cmd");
+  public readonly label = "Update marker";
+  public readonly timestamp = Date.now();
+  private readonly markerId: string;
+  private readonly patch: { time?: number; label?: string; color?: string };
+  private prevMarker: TimelineMarker | null = null;
+
+  constructor(
+    markerId: string,
+    patch: { time?: number; label?: string; color?: string }
+  ) {
+    this.markerId = markerId;
+    this.patch = { ...patch };
+  }
+
+  execute(project: ProjectDocument): ProjectDocument {
+    const markers = project.markers ?? [];
+    const idx = markers.findIndex((m) => m.id === this.markerId);
+    if (idx >= 0) {
+      this.prevMarker = structuredClone(markers[idx]);
+      const updated: TimelineMarker = {
+        ...markers[idx],
+        ...this.patch,
+        time:
+          this.patch.time !== undefined
+            ? Math.max(0, Number(this.patch.time.toFixed(3)))
+            : markers[idx].time,
+        label:
+          this.patch.label !== undefined
+            ? this.patch.label.trim() || "Marker"
+            : markers[idx].label,
+      };
+      const next = [...markers];
+      next[idx] = updated;
+      next.sort((a, b) => a.time - b.time);
+      project.markers = next;
+    }
+    return project;
+  }
+
+  undo(project: ProjectDocument): ProjectDocument {
+    if (this.prevMarker) {
+      const next = (project.markers ?? []).filter((m) => m.id !== this.markerId);
+      next.push(structuredClone(this.prevMarker));
+      next.sort((a, b) => a.time - b.time);
+      project.markers = next;
+    }
+    return project;
+  }
+}
+
+export class ClearMarkersCommand implements EditorCommand {
+  public readonly id = generateId("cmd");
+  public readonly label = "Clear all markers";
+  public readonly timestamp = Date.now();
+  private prevMarkers: TimelineMarker[] | null = null;
+
+  execute(project: ProjectDocument): ProjectDocument {
+    this.prevMarkers = structuredClone(project.markers ?? []);
+    project.markers = [];
+    return project;
+  }
+
+  undo(project: ProjectDocument): ProjectDocument {
+    if (this.prevMarkers) {
+      project.markers = structuredClone(this.prevMarkers);
+    }
+    return project;
+  }
+}
+
+export class RippleDeleteRangeCommand implements EditorCommand {
+  public readonly id = generateId("cmd");
+  public readonly label: string;
+  public readonly timestamp = Date.now();
+  private readonly startSec: number;
+  private readonly endSec: number;
+  private prevTracks: Track[] | null = null;
+  private prevMarkers: TimelineMarker[] | null = null;
+
+  constructor(startSec: number, endSec: number) {
+    this.startSec = Math.max(0, Math.min(startSec, endSec));
+    this.endSec = Math.max(this.startSec, Math.max(startSec, endSec));
+    this.label = `Ripple cut ${this.startSec.toFixed(1)}s–${this.endSec.toFixed(1)}s`;
+  }
+
+  execute(project: ProjectDocument): ProjectDocument {
+    const span = this.endSec - this.startSec;
+    if (span <= 1e-4) return project;
+
+    this.prevTracks = structuredClone(project.tracks);
+    this.prevMarkers = structuredClone(project.markers ?? []);
+
+    project.tracks = project.tracks.map((track) => {
+      if (track.locked) return track;
+
+      // 1. Split clips crossing startSec or endSec
+      let clips = structuredClone(track.clips);
+      for (const boundary of [this.startSec, this.endSec]) {
+        const next: Clip[] = [];
+        for (const c of clips) {
+          const pair = splitClipAt(c, boundary);
+          if (pair) next.push(pair[0], pair[1]);
+          else next.push(c);
+        }
+        clips = next;
+      }
+
+      // 2. Delete segments completely inside [startSec, endSec], ripple later clips left cleanly
+      const deleteIds = new Set(
+        clips
+          .filter((c) => {
+            const cEnd = c.start + getClipTimelineDuration(c);
+            return c.start >= this.startSec - 1e-4 && cEnd <= this.endSec + 1e-4;
+          })
+          .map((c) => c.id)
+      );
+
+      if (deleteIds.size > 0) {
+        return rippleDeleteOnTrack({ ...track, clips }, deleteIds);
+      }
+
+      // If no clips were inside [startSec, endSec] (empty gap cut), close the empty gap cleanly
+      const shifted = clips.map((c) =>
+        c.start >= this.endSec - 1e-4
+          ? { ...c, start: Math.max(this.startSec, Number((c.start - span).toFixed(6))) }
+          : c
+      );
+      return { ...track, clips: resolveTrackClipsNonOverlapping(shifted) };
+    });
+
+    project.markers = (project.markers ?? [])
+      .filter((m) => m.time < this.startSec - 1e-4 || m.time >= this.endSec - 1e-4)
+      .map((m) =>
+        m.time >= this.endSec - 1e-4
+          ? { ...m, time: Math.max(this.startSec, Number((m.time - span).toFixed(3))) }
+          : m
+      );
+
+    return project;
+  }
+
+  undo(project: ProjectDocument): ProjectDocument {
+    if (this.prevTracks) {
+      project.tracks = structuredClone(this.prevTracks);
+    }
+    if (this.prevMarkers) {
+      project.markers = structuredClone(this.prevMarkers);
+    }
+    return project;
+  }
+}
+
 export class AddTextClipCommand implements EditorCommand {
   public readonly id = generateId("cmd");
   public readonly label: string;
@@ -872,7 +1084,13 @@ export class AddTextClipCommand implements EditorCommand {
   execute(project: ProjectDocument): ProjectDocument {
     const track = project.tracks.find((t) => t.id === this.trackId);
     if (!track || track.kind !== "video" || track.locked) return project;
-    track.clips.push(structuredClone(this.clip));
+    const item = structuredClone(this.clip);
+    item.start = findNonOverlappingInsertStart(
+      track.clips,
+      item.start,
+      getClipTimelineDuration(item)
+    );
+    track.clips.push(item);
     track.clips.sort((a, b) => a.start - b.start);
     return project;
   }

@@ -9,9 +9,12 @@ import {
   Track,
 } from "../model/project";
 import {
+  clampMoveDeltaForClips,
+  clampTrimTimeToNeighbors,
   collectSnapPoints,
   computeFollowScrollLeft,
   computeTrimmedClip,
+  findNonOverlappingInsertStart,
   findSnapTarget,
 } from "../model/timelineOps";
 import {
@@ -77,21 +80,42 @@ interface TimelineEditorProps {
   snapEnabled: boolean;
   pxPerSec: number;
   binDrag: BinDragPayload | null;
+  markInSec?: number | null;
+  markOutSec?: number | null;
   onPlayheadChange: (sec: number) => void;
   onZoomChange: (pxPerSec: number, anchorSec?: number) => void;
   onSelectClips: (ids: Set<string>) => void;
   onMoveClips: (
-    updates: Array<{ clipId: string; targetTrackId: string; newStart: number }>
+    updates: Array<{ clipId: string; targetTrackId: string; newStart: number }>,
+    allowOverlap?: boolean
   ) => void;
-  onTrimClip: (clipId: string, edge: "left" | "right", newTimeSec: number) => void;
+  onTrimClip: (
+    clipId: string,
+    edge: "left" | "right",
+    newTimeSec: number,
+    allowOverlap?: boolean
+  ) => void;
   onDropAsset: (trackId: string, asset: Asset, startSec: number) => void;
   onToggleMute: (trackId: string) => void;
   onToggleLock: (trackId: string) => void;
   onRemoveMarker: (markerId: string) => void;
+  onUpdateMarker?: (
+    markerId: string,
+    patch: { time?: number; label?: string; color?: string }
+  ) => void;
+  onOpenMarkerEditor?: (markerId: string) => void;
 }
 
 type DragInteraction =
   | { kind: "scrub" }
+  | {
+      kind: "marker";
+      markerId: string;
+      origTime: number;
+      previewTimeSec: number;
+      startMouseX: number;
+      moved: boolean;
+    }
   | {
       kind: "move";
       anchorClipId: string;
@@ -106,6 +130,7 @@ type DragInteraction =
       }>;
       previewDeltaSec: number;
       previewTrackDelta: number;
+      allowOverlap: boolean;
     }
   | {
       kind: "trim";
@@ -114,6 +139,7 @@ type DragInteraction =
       origClip: Clip;
       asset?: Asset;
       previewTimeSec: number;
+      allowOverlap: boolean;
     }
   | {
       kind: "marquee";
@@ -147,6 +173,10 @@ export function TimelineEditor({
   onToggleMute,
   onToggleLock,
   onRemoveMarker,
+  markInSec = null,
+  markOutSec = null,
+  onUpdateMarker,
+  onOpenMarkerEditor,
 }: TimelineEditorProps) {
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -363,12 +393,14 @@ export function TimelineEditor({
     const rawStart = timeFromX(localX);
     const snaps = collectSnapPoints(project, playheadSec);
     const snapped = findSnapTarget(rawStart, snaps, pxPerSec, snapEnabled);
+    const dur = binDrag.asset.duration > 0 ? binDrag.asset.duration : 5;
+    const safeStart = findNonOverlappingInsertStart(track.clips, snapped.time, dur);
     return {
       trackIndex: tIdx,
       trackId: track.id,
-      startSec: snapped.time,
+      startSec: safeStart,
       snappedTo: snapped.snappedTo,
-      duration: binDrag.asset.duration > 0 ? binDrag.asset.duration : 5,
+      duration: dur,
     };
   }, [binDrag, trackIndexFromY, project, playheadSec, timeFromX, pxPerSec, snapEnabled]);
 
@@ -681,11 +713,70 @@ export function TimelineEditor({
       ctx.fillRect(cx0, RULER_H - 4, Math.max(2, cx1 - cx0), 3);
     }
 
+    // Marked In / Out span highlight + brackets
+    if (markInSec !== null && markOutSec !== null) {
+      const rStart = Math.min(markInSec, markOutSec);
+      const rEnd = Math.max(markInSec, markOutSec);
+      const rx0 = xFromTime(rStart);
+      const rx1 = xFromTime(rEnd);
+      if (rx1 > 0 && rx0 < w && rx1 - rx0 >= 1) {
+        const clampedX0 = Math.max(0, rx0);
+        const clampedX1 = Math.min(w, rx1);
+        ctx.fillStyle = "rgba(16, 185, 129, 0.22)";
+        ctx.fillRect(clampedX0, 0, clampedX1 - clampedX0, RULER_H);
+        ctx.fillStyle = "rgba(16, 185, 129, 0.08)";
+        ctx.fillRect(clampedX0, RULER_H, clampedX1 - clampedX0, h - RULER_H);
+      }
+    }
+
+    for (const bound of [
+      { sec: markInSec, label: "IN", color: "#34d399" },
+      { sec: markOutSec, label: "OUT", color: "#fbbf24" },
+    ]) {
+      if (bound.sec === null || bound.sec === undefined) continue;
+      const bx = Math.round(xFromTime(bound.sec)) + 0.5;
+      if (bx < -20 || bx > w + 20) continue;
+      ctx.save();
+      ctx.strokeStyle = bound.color;
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(bx, 0);
+      ctx.lineTo(bx, h);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = bound.color;
+      const tagW = bound.label === "IN" ? 16 : 22;
+      const tagX = bound.label === "IN" ? bx : bx - tagW;
+      ctx.fillRect(tagX, RULER_H - 11, tagW, 10);
+      ctx.fillStyle = "#09090b";
+      ctx.font = "bold 8px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText(bound.label, tagX + 2, RULER_H - 3);
+      ctx.restore();
+    }
+
     // Markers on ruler
     for (const marker of project.markers ?? []) {
-      const mx = xFromTime(marker.time);
-      if (mx < -20 || mx > w + 20) continue;
-      ctx.fillStyle = marker.color || "#f59e0b";
+      const mTime =
+        drag?.kind === "marker" && drag.markerId === marker.id
+          ? drag.previewTimeSec
+          : marker.time;
+      const mx = xFromTime(mTime);
+      if (mx < -40 || mx > w + 40) continue;
+      const mColor = marker.color || "#f59e0b";
+
+      ctx.save();
+      ctx.strokeStyle = mColor;
+      ctx.globalAlpha = 0.48;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(mx + 0.5, 17);
+      ctx.lineTo(mx + 0.5, h);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = mColor;
       ctx.beginPath();
       ctx.moveTo(mx - 5, 2);
       ctx.lineTo(mx + 5, 2);
@@ -695,12 +786,23 @@ export function TimelineEditor({
       ctx.closePath();
       ctx.fill();
 
-      ctx.strokeStyle = "rgba(245, 158, 11, 0.45)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(mx + 0.5, 17);
-      ctx.lineTo(mx + 0.5, h);
-      ctx.stroke();
+      const lbl = marker.label?.trim();
+      if (lbl) {
+        ctx.font = "600 9px system-ui, -apple-system, sans-serif";
+        const shortLbl = lbl.length > 16 ? `${lbl.slice(0, 15)}…` : lbl;
+        const tw = Math.ceil(ctx.measureText(shortLbl).width) + 8;
+        ctx.save();
+        ctx.fillStyle = "rgba(9, 9, 11, 0.85)";
+        ctx.strokeStyle = mColor;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(mx + 7, 3, tw, 13, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#f4f4f5";
+        ctx.fillText(shortLbl, mx + 11, 12.5);
+        ctx.restore();
+      }
     }
 
     // Snap guide vertical line
@@ -762,6 +864,8 @@ export function TimelineEditor({
     assetsById,
     snapLineSec,
     binDropPreview,
+    markInSec,
+    markOutSec,
     renderTick,
     xFromTime,
     timeFromX,
@@ -777,16 +881,28 @@ export function TimelineEditor({
     const localX = e.clientX - rect.left;
     const localY = e.clientY - rect.top;
 
-    // Click on ruler -> check marker removal on right/alt click, else scrub playhead
+    // Click on ruler -> right/alt click removes marker, click/drag marker moves or seeks, else scrub playhead
     if (localY < RULER_H) {
+      const hitMarker = (project.markers ?? []).find(
+        (m) => Math.abs(xFromTime(m.time) - localX) <= 8
+      );
       if (e.altKey || e.button === 2) {
-        const hitMarker = (project.markers ?? []).find(
-          (m) => Math.abs(xFromTime(m.time) - localX) <= 8
-        );
         if (hitMarker) {
           onRemoveMarker(hitMarker.id);
           return;
         }
+      }
+      if (hitMarker && e.button === 0) {
+        dragRef.current = {
+          kind: "marker",
+          markerId: hitMarker.id,
+          origTime: hitMarker.time,
+          previewTimeSec: hitMarker.time,
+          startMouseX: localX,
+          moved: false,
+        };
+        scheduleRedraw();
+        return;
       }
       dragRef.current = { kind: "scrub" };
       const raw = timeFromX(localX);
@@ -841,6 +957,7 @@ export function TimelineEditor({
           hit.edge === "left"
             ? hit.clip.start
             : hit.clip.start + getClipTimelineDuration(hit.clip),
+        allowOverlap: e.altKey,
       };
       return;
     }
@@ -875,6 +992,7 @@ export function TimelineEditor({
       initialClips,
       previewDeltaSec: 0,
       previewTrackDelta: 0,
+      allowOverlap: e.altKey,
     };
   };
 
@@ -888,7 +1006,10 @@ export function TimelineEditor({
 
     if (!drag) {
       if (localY < RULER_H) {
-        setCursorStyle("ew-resize");
+        const hoverMarker = (project.markers ?? []).some(
+          (m) => Math.abs(xFromTime(m.time) - localX) <= 8
+        );
+        setCursorStyle(hoverMarker ? "grab" : "ew-resize");
         return;
       }
       const hit = hitTestClip(localX, localY);
@@ -896,6 +1017,21 @@ export function TimelineEditor({
       else if (hit.track.locked) setCursorStyle("not-allowed");
       else if (hit.edge === "left" || hit.edge === "right") setCursorStyle("ew-resize");
       else setCursorStyle("grab");
+      return;
+    }
+
+    if (drag.kind === "marker") {
+      if (Math.abs(localX - drag.startMouseX) > 2) {
+        drag.moved = true;
+      }
+      if (drag.moved) {
+        const raw = timeFromX(localX);
+        const snaps = collectSnapPoints(project, playheadSec);
+        const snapped = findSnapTarget(raw, snaps, pxPerSec, snapEnabled);
+        drag.previewTimeSec = snapped.time;
+        setSnapLineSec(snapped.snappedTo);
+        scheduleRedraw();
+      }
       return;
     }
 
@@ -912,7 +1048,15 @@ export function TimelineEditor({
       const raw = timeFromX(localX);
       const snaps = collectSnapPoints(project, playheadSec, new Set([drag.clipId]));
       const snapped = findSnapTarget(raw, snaps, pxPerSec, snapEnabled);
-      drag.previewTimeSec = snapped.time;
+      const allowOverlap = e.altKey;
+      drag.allowOverlap = allowOverlap;
+      const track = project.tracks.find((t) =>
+        t.clips.some((c) => c.id === drag.clipId)
+      );
+      drag.previewTimeSec =
+        allowOverlap || !track
+          ? snapped.time
+          : clampTrimTimeToNeighbors(track.clips, drag.clipId, drag.edge, snapped.time);
       setSnapLineSec(snapped.snappedTo);
       scheduleRedraw();
       return;
@@ -950,7 +1094,44 @@ export function TimelineEditor({
       }
 
       const minAllowed = Math.min(...drag.initialClips.map((c) => c.start));
-      drag.previewDeltaSec = Math.max(-minAllowed, finalDelta);
+      let clampedDelta = Math.max(-minAllowed, finalDelta);
+      const allowOverlap = e.altKey;
+      drag.allowOverlap = allowOverlap;
+
+      if (!allowOverlap) {
+        const targetGroups = new Map<string, typeof drag.initialClips>();
+        for (const ic of drag.initialClips) {
+          const origIdx = project.tracks.findIndex((tr) => tr.id === ic.trackId);
+          let nextIdx = origIdx + trackDelta;
+          nextIdx = Math.max(0, Math.min(project.tracks.length - 1, nextIdx));
+          const target = project.tracks[nextIdx];
+          const finalTrackId =
+            target && !target.locked && target.kind === ic.trackKind
+              ? target.id
+              : ic.trackId;
+          const group = targetGroups.get(finalTrackId) ?? [];
+          group.push(ic);
+          targetGroups.set(finalTrackId, group);
+        }
+
+        for (let pass = 0; pass < Math.min(2, targetGroups.size); pass++) {
+          for (const [targetTrackId, group] of targetGroups) {
+            const targetTrack = project.tracks.find((tr) => tr.id === targetTrackId);
+            if (!targetTrack) continue;
+            clampedDelta = clampMoveDeltaForClips(
+              targetTrack.clips,
+              group.map((g) => ({
+                clipId: g.clipId,
+                origStart: g.start,
+                dur: g.dur,
+              })),
+              clampedDelta
+            );
+          }
+        }
+      }
+
+      drag.previewDeltaSec = Math.max(-minAllowed, clampedDelta);
       drag.previewTrackDelta = trackDelta;
       setSnapLineSec(snappedAt);
       scheduleRedraw();
@@ -982,17 +1163,27 @@ export function TimelineEditor({
     }
   };
 
-  const handlePointerUp = () => {
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const drag = dragRef.current;
     dragRef.current = null;
     setSnapLineSec(null);
     if (!drag) return;
 
+    if (drag.kind === "marker") {
+      if (drag.moved && Math.abs(drag.previewTimeSec - drag.origTime) > 0.005) {
+        onUpdateMarker?.(drag.markerId, { time: drag.previewTimeSec });
+      } else {
+        onPlayheadChange(drag.origTime);
+      }
+      scheduleRedraw();
+      return;
+    }
+
     if (drag.kind === "trim") {
       const origEnd = drag.origClip.start + getClipTimelineDuration(drag.origClip);
       const origEdge = drag.edge === "left" ? drag.origClip.start : origEnd;
       if (Math.abs(drag.previewTimeSec - origEdge) > 0.001) {
-        onTrimClip(drag.clipId, drag.edge, drag.previewTimeSec);
+        onTrimClip(drag.clipId, drag.edge, drag.previewTimeSec, drag.allowOverlap || e.altKey);
       }
       scheduleRedraw();
       return;
@@ -1015,9 +1206,24 @@ export function TimelineEditor({
             newStart: Math.max(0, ic.start + drag.previewDeltaSec),
           };
         });
-        onMoveClips(updates);
+        onMoveClips(updates, drag.allowOverlap || e.altKey);
       }
       scheduleRedraw();
+    }
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    if (localY >= RULER_H) return;
+    const hitMarker = (project.markers ?? []).find(
+      (m) => Math.abs(xFromTime(m.time) - localX) <= 8
+    );
+    if (hitMarker) {
+      onOpenMarkerEditor?.(hitMarker.id);
     }
   };
 
@@ -1121,6 +1327,7 @@ export function TimelineEditor({
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
+            onDoubleClick={handleDoubleClick}
             onContextMenu={(e) => e.preventDefault()}
             className="block touch-none"
           />

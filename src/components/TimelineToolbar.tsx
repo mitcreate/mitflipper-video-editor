@@ -1,16 +1,22 @@
 import {
   BookmarkPlus,
+  ChevronLeft,
+  ChevronRight,
   ClipboardCopy,
   ClipboardPaste,
   Crosshair,
+  List,
   Magnet,
   Mic,
   Scissors,
   Trash2,
   Type,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { TimelineMarker } from "../model/project";
+import { MarkerManagerPopover } from "./MarkerManagerPopover";
 
 interface TimelineToolbarProps {
   playheadSec: number;
@@ -23,6 +29,11 @@ interface TimelineToolbarProps {
   pxPerSec: number;
   shuttleRate: number;
   isPlaying: boolean;
+  markers: TimelineMarker[];
+  showMarkerManager: boolean;
+  focusMarkerId?: string | null;
+  markInSec: number | null;
+  markOutSec: number | null;
   onSplit: () => void;
   onDelete: () => void;
   onRippleDelete: () => void;
@@ -31,6 +42,22 @@ interface TimelineToolbarProps {
   onToggleSnap: () => void;
   onToggleFollow: () => void;
   onAddMarker: () => void;
+  onToggleMarkerManager: () => void;
+  onCloseMarkerManager: () => void;
+  onAddCustomMarker: (label: string, color: string) => void;
+  onUpdateMarker: (
+    markerId: string,
+    patch: { time?: number; label?: string; color?: string }
+  ) => void;
+  onRemoveMarker: (markerId: string) => void;
+  onClearMarkers: () => void;
+  onJumpPrevMarker: () => void;
+  onJumpNextMarker: () => void;
+  onSeek: (sec: number) => void;
+  onSetMarkIn: () => void;
+  onSetMarkOut: () => void;
+  onClearMarks: () => void;
+  onRippleCutRange: () => void;
   onAddText: () => void;
   onOpenVoiceOver: () => void;
   onZoomIn: () => void;
@@ -57,6 +84,11 @@ export function TimelineToolbar({
   pxPerSec,
   shuttleRate,
   isPlaying,
+  markers,
+  showMarkerManager,
+  focusMarkerId,
+  markInSec,
+  markOutSec,
   onSplit,
   onDelete,
   onRippleDelete,
@@ -65,14 +97,47 @@ export function TimelineToolbar({
   onToggleSnap,
   onToggleFollow,
   onAddMarker,
+  onToggleMarkerManager,
+  onCloseMarkerManager,
+  onAddCustomMarker,
+  onUpdateMarker,
+  onRemoveMarker,
+  onClearMarkers,
+  onJumpPrevMarker,
+  onJumpNextMarker,
+  onSeek,
+  onSetMarkIn,
+  onSetMarkOut,
+  onClearMarks,
+  onRippleCutRange,
   onAddText,
   onOpenVoiceOver,
   onZoomIn,
   onZoomOut,
   onZoomFit,
 }: TimelineToolbarProps) {
+  const hasCutRange =
+    markInSec !== null &&
+    markOutSec !== null &&
+    Math.abs(markOutSec - markInSec) > 0.05;
+
   return (
-    <div className="px-3 py-1.5 bg-zinc-900 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 select-none">
+    <div className="relative px-3 py-1.5 bg-zinc-900 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 select-none">
+      <MarkerManagerPopover
+        visible={showMarkerManager}
+        onClose={onCloseMarkerManager}
+        markers={markers}
+        playheadSec={playheadSec}
+        fps={fps}
+        focusMarkerId={focusMarkerId}
+        onAddMarker={onAddCustomMarker}
+        onUpdateMarker={onUpdateMarker}
+        onRemoveMarker={onRemoveMarker}
+        onClearAll={onClearMarkers}
+        onJumpPrev={onJumpPrevMarker}
+        onJumpNext={onJumpNextMarker}
+        onSeek={onSeek}
+      />
       <div className="flex items-center gap-1.5">
         <button
           onClick={onSplit}
@@ -151,14 +216,88 @@ export function TimelineToolbar({
           Follow
         </button>
 
-        <button
-          onClick={onAddMarker}
-          title="Add Marker at Playhead (M)"
-          className="flex items-center gap-1 px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
-        >
-          <BookmarkPlus className="w-3.5 h-3.5 text-amber-400" />
-          Marker
-        </button>
+        <div className="flex items-center gap-0.5 rounded bg-zinc-800/80 border border-zinc-700/70 p-0.5">
+          <button
+            onClick={onAddMarker}
+            title="Add Marker at Playhead (M)"
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-zinc-700 text-zinc-200"
+          >
+            <BookmarkPlus className="w-3.5 h-3.5 text-amber-400" />
+            Mark
+          </button>
+          <button
+            onClick={onJumpPrevMarker}
+            disabled={markers.length === 0}
+            title="Previous Marker (Alt+Left)"
+            className="p-0.5 rounded hover:bg-zinc-700 disabled:opacity-35 text-zinc-300"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={onToggleMarkerManager}
+            title="Manage Timeline Markers (double-click marker on ruler)"
+            className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium ${
+              showMarkerManager
+                ? "bg-amber-600/30 text-amber-200 border border-amber-500/60"
+                : "hover:bg-zinc-700 text-zinc-300"
+            }`}
+          >
+            <List className="w-3 h-3 text-amber-400" />
+            <span>{markers.length}</span>
+          </button>
+          <button
+            onClick={onJumpNextMarker}
+            disabled={markers.length === 0}
+            title="Next Marker (Alt+Right)"
+            className="p-0.5 rounded hover:bg-zinc-700 disabled:opacity-35 text-zinc-300"
+          >
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="flex items-center gap-0.5 rounded bg-zinc-800/80 border border-zinc-700/70 p-0.5">
+          <button
+            onClick={onSetMarkIn}
+            title="Set Range In (I)"
+            className={`px-1.5 py-0.5 rounded font-mono text-[11px] ${
+              markInSec !== null
+                ? "bg-emerald-950/90 text-emerald-300 border border-emerald-600/70"
+                : "hover:bg-zinc-700 text-zinc-300"
+            }`}
+          >
+            [ In
+          </button>
+          <button
+            onClick={onSetMarkOut}
+            title="Set Range Out (O)"
+            className={`px-1.5 py-0.5 rounded font-mono text-[11px] ${
+              markOutSec !== null
+                ? "bg-amber-950/90 text-amber-300 border border-amber-600/70"
+                : "hover:bg-zinc-700 text-zinc-300"
+            }`}
+          >
+            Out ]
+          </button>
+          {hasCutRange && (
+            <button
+              onClick={onRippleCutRange}
+              title="Ripple Delete Marked In/Out Range"
+              className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-950/80 hover:bg-red-900/80 text-red-200 border border-red-700/70 font-medium"
+            >
+              <Scissors className="w-3 h-3" />
+              Cut Range
+            </button>
+          )}
+          {(markInSec !== null || markOutSec !== null) && (
+            <button
+              onClick={onClearMarks}
+              title="Clear In/Out Marks (Alt+X)"
+              className="p-0.5 rounded hover:bg-zinc-700 text-zinc-400 hover:text-zinc-200"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
 
         <button
           onClick={onAddText}

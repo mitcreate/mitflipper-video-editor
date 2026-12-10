@@ -2,15 +2,20 @@ import { describe, expect, it } from "vitest";
 import {
   AddAssetsCommand,
   AddMarkerCommand,
+  ClearMarkersCommand,
   CommandHistory,
   DropAssetClipCommand,
   MoveClipsCommand,
   PasteClipsCommand,
+  RemoveMarkerCommand,
   RippleDeleteClipsCommand,
+  RippleDeleteRangeCommand,
   SplitClipsCommand,
   ToggleTrackLockCommand,
   ToggleTrackMuteCommand,
   TrimClipCommand,
+  UpdateClipCommand,
+  UpdateMarkerCommand,
 } from "../commands";
 import {
   Asset,
@@ -21,9 +26,12 @@ import {
 } from "../project";
 import {
   buildClipboardFromSelection,
+  clampMoveDeltaForClips,
+  clampTrimTimeToNeighbors,
   collectSnapPoints,
   computeFollowScrollLeft,
   computeTrimmedClip,
+  findNonOverlappingInsertStart,
   findSnapTarget,
   MIN_CLIP_TIMELINE_SEC,
   rippleDeleteOnTrack,
@@ -326,5 +334,142 @@ describe("Phase 1b timeline trim, split, ripple, and edge cases", () => {
 
     expect(shouldAutoGenerateProxy(webm1080, "always")).toBe(true);
     expect(shouldAutoGenerateProxy(uhd4k, "manual")).toBe(false);
+  });
+
+  it("never overlaps clips on the same track automatically during split, speed change, paste, drop, move, or trim unless manually allowed", () => {
+    const getV1 = (doc: typeof p) => doc.tracks.find((t) => t.id === "v1")!;
+    const history = new CommandHistory();
+    let p = createNewProject("ZeroOverlap", "16:9", 30);
+    const asset = makeVideoAsset("a1", 20);
+    p = history.execute(p, new AddAssetsCommand([asset]));
+    p = history.execute(p, new DropAssetClipCommand("v1", asset, 0));
+    expect(getV1(p).clips).toHaveLength(1);
+
+    // 1. Split at 6s -> [0..6] and [6..20] strictly adjacent with zero overlap
+    p = history.execute(p, new SplitClipsCommand([getV1(p).clips[0].id], 6));
+    expect(getV1(p).clips).toHaveLength(2);
+    const [left, right] = getV1(p).clips;
+    expect(left.start).toBe(0);
+    expect(left.start + getClipTimelineDuration(left)).toBeCloseTo(right.start, 4);
+
+    // 2. Slowing down left clip (speed 0.5 -> dur 12s) shifts right clip instead of overlapping it
+    p = history.execute(p, new UpdateClipCommand(left.id, { speed: 0.5 }));
+    const [leftSlow, rightShifted] = getV1(p).clips;
+    expect(leftSlow.start + getClipTimelineDuration(leftSlow)).toBeLessThanOrEqual(
+      rightShifted.start + 1e-4
+    );
+
+    // Undo speed change so we are back at [0..6] and [6..20]
+    p = history.undo(p);
+    const [c1, c2] = getV1(p).clips;
+
+    // 3. Dropping another asset onto occupied timestamp automatically lands after occupied region
+    const extraStart = findNonOverlappingInsertStart(getV1(p).clips, 2, 5);
+    expect(extraStart).toBeGreaterThanOrEqual(20);
+    p = history.execute(p, new DropAssetClipCommand("v1", makeVideoAsset("a2", 4), 2));
+    const c3 = getV1(p).clips[2];
+    expect(c3.start).toBeGreaterThanOrEqual(20);
+
+    // 4. Trimming right edge of c1 past c2.start stops flush at c2.start when allowOverlap=false
+    p = history.execute(p, new TrimClipCommand(c1.id, "right", 10, false));
+    const c1AfterTrim = getV1(p).clips.find((c) => c.id === c1.id)!;
+    expect(c1AfterTrim.start + getClipTimelineDuration(c1AfterTrim)).toBeLessThanOrEqual(
+      c2.start + 1e-4
+    );
+
+    // Trimming left edge of c2 before c1 end stops flush unless allowOverlap=true
+    const clampedLeft = clampTrimTimeToNeighbors(getV1(p).clips, c2.id, "left", 1);
+    expect(clampedLeft).toBeGreaterThanOrEqual(
+      c1AfterTrim.start + getClipTimelineDuration(c1AfterTrim) - 1e-4
+    );
+
+    // 5. Moving c3 onto c1/c2 stops flush or finds nearest free slot when allowOverlap=false
+    const clampedDelta = clampMoveDeltaForClips(
+      getV1(p).clips,
+      [{ clipId: c3.id, origStart: c3.start, dur: getClipTimelineDuration(c3) }],
+      -10
+    );
+    expect(c3.start + clampedDelta).toBeGreaterThanOrEqual(
+      c2.start + getClipTimelineDuration(c2) - 1e-4
+    );
+    p = history.execute(
+      p,
+      new MoveClipsCommand([{ clipId: c3.id, targetTrackId: "v1", newStart: 3 }], false)
+    );
+    const movedAuto = getV1(p).clips.find((c) => c.id === c3.id)!;
+    expect(movedAuto.start).toBeGreaterThanOrEqual(20);
+
+    // 6. Pasting inside an occupied region places after occupied span (zero auto overlap)
+    const copyItems = buildClipboardFromSelection(p, new Set([c1.id]));
+    p = history.execute(p, new PasteClipsCommand(copyItems, 1));
+    const sorted = [...getV1(p).clips].sort((a, b) => a.start - b.start);
+    for (let i = 1; i < sorted.length; i++) {
+      const prevEnd = sorted[i - 1].start + getClipTimelineDuration(sorted[i - 1]);
+      expect(sorted[i].start).toBeGreaterThanOrEqual(prevEnd - 1e-4);
+    }
+
+    // 7. Manual override (allowOverlap = true, triggered via Alt drag) explicitly allows overlapping
+    p = history.execute(
+      p,
+      new MoveClipsCommand([{ clipId: c3.id, targetTrackId: "v1", newStart: 3 }], true)
+    );
+    const movedManual = getV1(p).clips.find((c) => c.id === c3.id)!;
+    expect(movedManual.start).toBe(3);
+  });
+
+  it("supports timeline marker create, rename/recolor/move, clear, and In/Out ripple range cut with undo/redo", () => {
+    const getV1 = (doc: typeof p) => doc.tracks.find((t) => t.id === "v1")!;
+    const history = new CommandHistory();
+    let p = createNewProject("MarkersTest", "9:16", 30);
+    const asset = makeVideoAsset("mv1", 15);
+    p = history.execute(p, new AddAssetsCommand([asset]));
+    p = history.execute(p, new DropAssetClipCommand("v1", asset, 0));
+
+    // Add + update + remove + clear markers
+    p = history.execute(p, new AddMarkerCommand(2.5, "Intro", "#f59e0b"));
+    p = history.execute(p, new AddMarkerCommand(8.0, "Hook", "#06b6d4"));
+    p = history.execute(p, new AddMarkerCommand(12.0, "Outro", "#a855f7"));
+    expect(p.markers).toHaveLength(3);
+
+    const firstId = p.markers[0].id;
+    p = history.execute(
+      p,
+      new UpdateMarkerCommand(firstId, { label: "Hook Beat", color: "#10b981", time: 3.0 })
+    );
+    const edited = p.markers.find((m) => m.id === firstId)!;
+    expect(edited.label).toBe("Hook Beat");
+    expect(edited.color).toBe("#10b981");
+    expect(edited.time).toBe(3.0);
+
+    // Undo marker edit restores old time & label
+    p = history.undo(p);
+    expect(p.markers.find((m) => m.id === firstId)!.label).toBe("Intro");
+    p = history.redo(p);
+    expect(p.markers.find((m) => m.id === firstId)!.time).toBe(3.0);
+
+    // Cut In=5s .. Out=10s across timeline -> ripples remaining video clip & shifts 12s marker -> 7s
+    p = history.execute(p, new RippleDeleteRangeCommand(5, 10));
+    const v1Clips = getV1(p).clips;
+    expect(v1Clips).toHaveLength(2);
+    expect(v1Clips[0].start).toBe(0);
+    expect(v1Clips[0].out).toBeCloseTo(5, 3);
+    expect(v1Clips[1].start).toBeCloseTo(5, 3);
+    expect(v1Clips[1].in).toBeCloseTo(10, 3);
+    expect(v1Clips[1].out).toBeCloseTo(15, 3);
+    // Marker at 8s inside [5,10) was removed, marker at 12s shifted to 7s
+    expect(p.markers.map((m) => Number(m.time.toFixed(1)))).toEqual([3.0, 7.0]);
+
+    // Undo range cut restores 15s clip and 8s + 12s markers
+    p = history.undo(p);
+    expect(getV1(p).clips).toHaveLength(1);
+    expect(p.markers).toHaveLength(3);
+
+    // Clear all + undo + single remove
+    p = history.execute(p, new ClearMarkersCommand());
+    expect(p.markers).toHaveLength(0);
+    p = history.undo(p);
+    expect(p.markers).toHaveLength(3);
+    p = history.execute(p, new RemoveMarkerCommand(p.markers[1].id));
+    expect(p.markers).toHaveLength(2);
   });
 });

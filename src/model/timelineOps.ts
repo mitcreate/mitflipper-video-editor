@@ -126,17 +126,189 @@ export function splitClipAt(clip: Clip, playheadSec: number): [Clip, Clip] | nul
     return null;
   }
 
+  const leftOut = Number(sourceSplit.toFixed(6));
+  const rightStart = Number(
+    (clip.start + (leftOut - clip.in) / speed).toFixed(6)
+  );
   const left: Clip = {
     ...structuredClone(clip),
-    out: Number(sourceSplit.toFixed(6)),
+    out: leftOut,
   };
   const right: Clip = {
     ...structuredClone(clip),
     id: generateId("clip"),
-    in: Number(sourceSplit.toFixed(6)),
-    start: Number(playheadSec.toFixed(6)),
+    in: leftOut,
+    start: rightStart,
   };
   return [left, right];
+}
+
+/**
+ * Ensures no two clips on the same track automatically overlap each other by
+ * preserving start order and shifting any colliding later clip flush to the end
+ * of the preceding clip.
+ */
+export function resolveTrackClipsNonOverlapping(
+  clips: Clip[],
+  priorityIds?: Set<string>
+): Clip[] {
+  const sorted = [...clips].sort((a, b) => {
+    const diff = a.start - b.start;
+    if (Math.abs(diff) <= EPS && priorityIds) {
+      const aPri = priorityIds.has(a.id) ? 0 : 1;
+      const bPri = priorityIds.has(b.id) ? 0 : 1;
+      if (aPri !== bPri) return aPri - bPri;
+    }
+    return diff;
+  });
+
+  let cursorEnd = 0;
+  return sorted.map((clip) => {
+    const dur = getClipTimelineDuration(clip);
+    const nextStart =
+      clip.start < cursorEnd - EPS
+        ? Number(cursorEnd.toFixed(6))
+        : Math.max(0, clip.start);
+    cursorEnd = nextStart + dur;
+    if (Math.abs(nextStart - clip.start) > EPS) {
+      return { ...clip, start: nextStart };
+    }
+    return clip;
+  });
+}
+
+function getFreeTrackIntervals(
+  staticClips: Clip[],
+  minWidth: number
+): Array<{ start: number; end: number }> {
+  const sorted = [...staticClips].sort((a, b) => a.start - b.start);
+  const free: Array<{ start: number; end: number }> = [];
+  let cursor = 0;
+  for (const c of sorted) {
+    const cEnd = c.start + getClipTimelineDuration(c);
+    if (c.start - cursor >= minWidth - EPS) {
+      free.push({ start: cursor, end: c.start });
+    }
+    cursor = Math.max(cursor, cEnd);
+  }
+  free.push({ start: cursor, end: Number.POSITIVE_INFINITY });
+  return free;
+}
+
+/**
+ * Finds the nearest non-overlapping start >= desiredStart for newly inserted/pasted clips.
+ */
+export function findNonOverlappingInsertStart(
+  clips: Clip[],
+  desiredStart: number,
+  dur: number,
+  excludeIds: Set<string> = new Set()
+): number {
+  const safeDesired = Math.max(0, desiredStart);
+  const safeDur = Math.max(MIN_CLIP_TIMELINE_SEC, dur);
+  const sorted = clips
+    .filter((c) => !excludeIds.has(c.id))
+    .sort((a, b) => a.start - b.start);
+
+  let candidate = safeDesired;
+  for (const c of sorted) {
+    const cEnd = c.start + getClipTimelineDuration(c);
+    if (cEnd <= candidate + EPS) continue;
+    if (candidate + safeDur <= c.start + EPS) break;
+    candidate = cEnd;
+  }
+  return Number(candidate.toFixed(6));
+}
+
+/**
+ * Clamps a moved clip start to the nearest non-overlapping slot on a track.
+ * Clips stop flush against neighbors rather than overlapping unless overridden with Alt.
+ */
+export function clampNonOverlappingClipStart(
+  staticClips: Clip[],
+  desiredStart: number,
+  dur: number
+): number {
+  const safeDesired = Math.max(0, desiredStart);
+  const safeDur = Math.max(MIN_CLIP_TIMELINE_SEC, dur);
+  const free = getFreeTrackIntervals(staticClips, safeDur);
+
+  let bestStart = safeDesired;
+  let bestDist = Number.POSITIVE_INFINITY;
+
+  for (const gap of free) {
+    const maxStart = Number.isFinite(gap.end)
+      ? Math.max(gap.start, gap.end - safeDur)
+      : Number.POSITIVE_INFINITY;
+    const clamped = Math.min(maxStart, Math.max(gap.start, safeDesired));
+    const dist = Math.abs(clamped - safeDesired);
+    if (dist < bestDist - EPS) {
+      bestDist = dist;
+      bestStart = clamped;
+    }
+  }
+  return Number(Math.max(0, bestStart).toFixed(6));
+}
+
+/**
+ * Clamps trim edge time against immediate neighbors on the same track unless
+ * manual overlap override (Alt key) is active.
+ */
+export function clampTrimTimeToNeighbors(
+  clips: Clip[],
+  clipId: string,
+  edge: "left" | "right",
+  targetTimeSec: number
+): number {
+  const target = clips.find((c) => c.id === clipId);
+  if (!target) return targetTimeSec;
+  const targetStart = target.start;
+  const targetEnd = target.start + getClipTimelineDuration(target);
+
+  if (edge === "left") {
+    let prevEnd = 0;
+    for (const c of clips) {
+      if (c.id === clipId) continue;
+      const cEnd = c.start + getClipTimelineDuration(c);
+      if (cEnd <= targetStart + EPS && cEnd > prevEnd) {
+        prevEnd = cEnd;
+      }
+    }
+    return Math.max(prevEnd, targetTimeSec);
+  }
+
+  let nextStart = Number.POSITIVE_INFINITY;
+  for (const c of clips) {
+    if (c.id === clipId) continue;
+    if (c.start >= targetEnd - EPS && c.start < nextStart) {
+      nextStart = c.start;
+    }
+  }
+  return Math.min(nextStart, targetTimeSec);
+}
+
+/**
+ * Computes a collision-free horizontal deltaSec when dragging clips on a track.
+ */
+export function clampMoveDeltaForClips(
+  targetTrackClips: Clip[],
+  movingClips: Array<{ clipId: string; origStart: number; dur: number }>,
+  rawDeltaSec: number
+): number {
+  if (movingClips.length === 0) return rawDeltaSec;
+  const movingIds = new Set(movingClips.map((m) => m.clipId));
+  const staticClips = targetTrackClips.filter((c) => !movingIds.has(c.id));
+  const minOrig = Math.min(...movingClips.map((m) => m.origStart));
+  const maxOrigEnd = Math.max(...movingClips.map((m) => m.origStart + m.dur));
+  const groupSpan = Math.max(MIN_CLIP_TIMELINE_SEC, maxOrigEnd - minOrig);
+
+  const desiredGroupStart = Math.max(0, minOrig + rawDeltaSec);
+  const clampedGroupStart = clampNonOverlappingClipStart(
+    staticClips,
+    desiredGroupStart,
+    groupSpan
+  );
+  return Number((clampedGroupStart - minOrig).toFixed(6));
 }
 
 /**
@@ -193,8 +365,10 @@ export function rippleDeleteOnTrack(track: Track, deleteIds: Set<string>): Track
       };
     });
 
-  remaining.sort((a, b) => a.start - b.start);
-  return { ...track, clips: remaining };
+  return {
+    ...track,
+    clips: resolveTrackClipsNonOverlapping(remaining),
+  };
 }
 
 export interface CopiedClipItem {

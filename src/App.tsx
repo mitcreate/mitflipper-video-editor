@@ -13,6 +13,7 @@ import {
   ApplyAutoReframeCommand,
   ApplyBeatMarkersCommand,
   ApplyTemplateCommand,
+  ClearMarkersCommand,
   CommandHistory,
   DeleteCaptionCommand,
   DeleteClipsCommand,
@@ -26,6 +27,7 @@ import {
   RemoveKeyframeCommand,
   RemoveMarkerCommand,
   RippleDeleteClipsCommand,
+  RippleDeleteRangeCommand,
   SetKeyframeCommand,
   SplitClipsCommand,
   ToggleTrackLockCommand,
@@ -35,6 +37,7 @@ import {
   UpdateCaptionCommand,
   UpdateCaptionStyleCommand,
   UpdateClipCommand,
+  UpdateMarkerCommand,
   UpdateProjectSettingsCommand,
   UpdateTrackVolumeCommand,
 } from "./model/commands";
@@ -117,6 +120,10 @@ export default function App() {
   const [shuttleRate, setShuttleRate] = useState(1);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [followPlayhead, setFollowPlayhead] = useState(true);
+  const [markInSec, setMarkInSec] = useState<number | null>(null);
+  const [markOutSec, setMarkOutSec] = useState<number | null>(null);
+  const [showMarkerManager, setShowMarkerManager] = useState(false);
+  const [focusMarkerId, setFocusMarkerId] = useState<string | null>(null);
   const [pxPerSec, setPxPerSec] = useState(32);
   const [binDrag, setBinDrag] = useState<BinDragPayload | null>(null);
   const [previewQuality, setPreviewQuality] = useState<PreviewQualityMode>("proxy");
@@ -621,6 +628,32 @@ export default function App() {
         e.preventDefault();
         setIsPlaying(true);
         setShuttleRate((r) => (r <= -4 ? -4 : r >= 0 ? -1 : r * 2));
+      } else if (e.altKey && e.key === "ArrowLeft") {
+        e.preventDefault();
+        const sorted = [...(projectRef.current.markers ?? [])].sort((a, b) => a.time - b.time);
+        const cur = playheadRef.current;
+        const prev = [...sorted].reverse().find((m) => m.time < cur - 0.05) ?? sorted[sorted.length - 1];
+        if (prev) {
+          setIsPlaying(false);
+          setShuttleRate(1);
+          audioEngineRef.current?.seek(prev.time);
+          setPlayheadSec(prev.time);
+        }
+      } else if (e.altKey && e.key === "ArrowRight") {
+        e.preventDefault();
+        const sorted = [...(projectRef.current.markers ?? [])].sort((a, b) => a.time - b.time);
+        const cur = playheadRef.current;
+        const next = sorted.find((m) => m.time > cur + 0.05) ?? sorted[0];
+        if (next) {
+          setIsPlaying(false);
+          setShuttleRate(1);
+          audioEngineRef.current?.seek(next.time);
+          setPlayheadSec(next.time);
+        }
+      } else if (e.altKey && key === "x") {
+        e.preventDefault();
+        setMarkInSec(null);
+        setMarkOutSec(null);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         handleStepFrame(-1);
@@ -636,6 +669,12 @@ export default function App() {
       } else if (key === "m") {
         e.preventDefault();
         runCommand(new AddMarkerCommand(playheadRef.current));
+      } else if (key === "i") {
+        e.preventDefault();
+        setMarkInSec(playheadRef.current);
+      } else if (key === "o") {
+        e.preventDefault();
+        setMarkOutSec(playheadRef.current);
       } else if (key === "n") {
         e.preventDefault();
         setSnapEnabled((s) => !s);
@@ -677,6 +716,9 @@ export default function App() {
     setMissingAssetIds(new Set());
     setSelectedAssetId(null);
     setSelectedClipIds(new Set());
+    setMarkInSec(null);
+    setMarkOutSec(null);
+    setShowMarkerManager(false);
     setPlayheadSec(0);
     setIsPlaying(false);
     setProxyProgress({});
@@ -1012,6 +1054,11 @@ export default function App() {
           pxPerSec={pxPerSec}
           shuttleRate={shuttleRate}
           isPlaying={isPlaying}
+          markers={project.markers ?? []}
+          showMarkerManager={showMarkerManager}
+          focusMarkerId={focusMarkerId}
+          markInSec={markInSec}
+          markOutSec={markOutSec}
           onSplit={handleSplitAtPlayhead}
           onDelete={() => handleDeleteSelected(false)}
           onRippleDelete={() => handleDeleteSelected(true)}
@@ -1020,6 +1067,68 @@ export default function App() {
           onToggleSnap={() => setSnapEnabled((s) => !s)}
           onToggleFollow={() => setFollowPlayhead((f) => !f)}
           onAddMarker={() => runCommand(new AddMarkerCommand(playheadSec))}
+          onToggleMarkerManager={() => setShowMarkerManager((v) => !v)}
+          onCloseMarkerManager={() => {
+            setShowMarkerManager(false);
+            setFocusMarkerId(null);
+          }}
+          onAddCustomMarker={(label, color) =>
+            runCommand(new AddMarkerCommand(playheadSec, label, color))
+          }
+          onUpdateMarker={(id, patch) =>
+            runCommand(new UpdateMarkerCommand(id, patch))
+          }
+          onRemoveMarker={(id) => runCommand(new RemoveMarkerCommand(id))}
+          onClearMarkers={() => runCommand(new ClearMarkersCommand())}
+          onJumpPrevMarker={() => {
+            const sorted = [...(project.markers ?? [])].sort((a, b) => a.time - b.time);
+            const prev =
+              [...sorted].reverse().find((m) => m.time < playheadSec - 0.05) ??
+              sorted[sorted.length - 1];
+            if (prev) {
+              setIsPlaying(false);
+              setShuttleRate(1);
+              audioEngineRef.current?.seek(prev.time);
+              setPlayheadSec(prev.time);
+            }
+          }}
+          onJumpNextMarker={() => {
+            const sorted = [...(project.markers ?? [])].sort((a, b) => a.time - b.time);
+            const next = sorted.find((m) => m.time > playheadSec + 0.05) ?? sorted[0];
+            if (next) {
+              setIsPlaying(false);
+              setShuttleRate(1);
+              audioEngineRef.current?.seek(next.time);
+              setPlayheadSec(next.time);
+            }
+          }}
+          onSeek={(sec) => {
+            const clamped = Math.max(0, sec);
+            setIsPlaying(false);
+            setShuttleRate(1);
+            audioEngineRef.current?.seek(clamped);
+            setPlayheadSec(clamped);
+          }}
+          onSetMarkIn={() => setMarkInSec(playheadSec)}
+          onSetMarkOut={() => setMarkOutSec(playheadSec)}
+          onClearMarks={() => {
+            setMarkInSec(null);
+            setMarkOutSec(null);
+          }}
+          onRippleCutRange={() => {
+            if (markInSec === null || markOutSec === null) return;
+            const rStart = Math.min(markInSec, markOutSec);
+            const rEnd = Math.max(markInSec, markOutSec);
+            if (rEnd - rStart <= 0.05) return;
+            runCommand(new RippleDeleteRangeCommand(rStart, rEnd));
+            setSelectedClipIds(new Set());
+            setIsPlaying(false);
+            setShuttleRate(1);
+            audioEngineRef.current?.seek(rStart);
+            setPlayheadSec(rStart);
+            setMarkInSec(null);
+            setMarkOutSec(null);
+          }}
           onAddText={handleAddTextClip}
           onOpenVoiceOver={() => setRightTab("audio")}
           onZoomIn={() =>
@@ -1040,6 +1149,8 @@ export default function App() {
           snapEnabled={snapEnabled}
           pxPerSec={pxPerSec}
           binDrag={binDrag}
+          markInSec={markInSec}
+          markOutSec={markOutSec}
           onPlayheadChange={(sec) => {
             const clamped = Math.max(0, sec);
             setIsPlaying(false);
@@ -1049,9 +1160,11 @@ export default function App() {
           }}
           onZoomChange={(next) => setPxPerSec(next)}
           onSelectClips={setSelectedClipIds}
-          onMoveClips={(updates) => runCommand(new MoveClipsCommand(updates))}
-          onTrimClip={(clipId, edge, t) =>
-            runCommand(new TrimClipCommand(clipId, edge, t))
+          onMoveClips={(updates, allowOverlap) =>
+            runCommand(new MoveClipsCommand(updates, allowOverlap))
+          }
+          onTrimClip={(clipId, edge, t, allowOverlap) =>
+            runCommand(new TrimClipCommand(clipId, edge, t, allowOverlap))
           }
           onDropAsset={(trackId, asset, startSec) => {
             const cmd = new DropAssetClipCommand(trackId, asset, startSec);
@@ -1063,6 +1176,13 @@ export default function App() {
           onToggleMute={(trackId) => runCommand(new ToggleTrackMuteCommand(trackId))}
           onToggleLock={(trackId) => runCommand(new ToggleTrackLockCommand(trackId))}
           onRemoveMarker={(id) => runCommand(new RemoveMarkerCommand(id))}
+          onUpdateMarker={(id, patch) =>
+            runCommand(new UpdateMarkerCommand(id, patch))
+          }
+          onOpenMarkerEditor={(id) => {
+            setFocusMarkerId(id);
+            setShowMarkerManager(true);
+          }}
         />
       </section>
 
