@@ -213,20 +213,34 @@ export function SettingsModal({
             </div>
           </div>
 
-          {/* Proxy Quality & Encoder */}
+          {/* Proxy Quality, Auto-Proxy Mode & Encoder */}
           <div className="grid grid-cols-2 gap-3">
-            <label className="p-2.5 rounded bg-zinc-950 border border-zinc-800 space-y-1.5">
-              <span className="text-zinc-300 font-medium block">{t(lang, "proxyQuality")}</span>
-              <select
-                value={draft.proxyQuality}
-                onChange={(e) => void handlePatch({ proxyQuality: e.target.value })}
-                className="w-full rounded bg-zinc-900 border border-zinc-700 px-2 py-1.5 text-zinc-100"
-              >
-                <option value="fast-360p">360p Fast (Lowest RAM / Weak Laptop)</option>
-                <option value="balanced-540p">540p Balanced (Recommended)</option>
-                <option value="crisp-720p">720p Crisp (Higher Quality)</option>
-              </select>
-            </label>
+            <div className="p-2.5 rounded bg-zinc-950 border border-zinc-800 space-y-2">
+              <label className="block space-y-1">
+                <span className="text-zinc-300 font-medium block">{t(lang, "proxyQuality")}</span>
+                <select
+                  value={draft.proxyQuality}
+                  onChange={(e) => void handlePatch({ proxyQuality: e.target.value })}
+                  className="w-full rounded bg-zinc-900 border border-zinc-700 px-2 py-1.5 text-zinc-100"
+                >
+                  <option value="fast-360p">360p Fast (Lowest RAM / Weak Laptop)</option>
+                  <option value="balanced-540p">540p Balanced (Recommended)</option>
+                  <option value="crisp-720p">720p Crisp (Higher Quality)</option>
+                </select>
+              </label>
+              <label className="block space-y-1">
+                <span className="text-zinc-300 font-medium block">{t(lang, "autoProxyMode")}</span>
+                <select
+                  value={draft.autoProxyMode ?? "smart"}
+                  onChange={(e) => void handlePatch({ autoProxyMode: e.target.value })}
+                  className="w-full rounded bg-zinc-900 border border-zinc-700 px-2 py-1.5 text-zinc-100"
+                >
+                  <option value="smart">Smart (&gt;1080p / MKV Only · Instant Import)</option>
+                  <option value="always">Always Build 540p Proxy on Import</option>
+                  <option value="manual">Manual Only (Click Proxy Button)</option>
+                </select>
+              </label>
+            </div>
 
             <div className="p-2.5 rounded bg-zinc-950 border border-zinc-800 space-y-1.5">
               <div className="flex items-center justify-between">

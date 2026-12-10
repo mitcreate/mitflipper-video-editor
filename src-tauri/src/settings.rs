@@ -3,11 +3,17 @@ use crate::persistence::{atomic_write_bytes, AppPaths};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+fn default_auto_proxy_mode() -> String {
+    "smart".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub cache_dir: String,
     pub proxy_quality: String,      // "fast-360p" | "balanced-540p" | "crisp-720p"
+    #[serde(default = "default_auto_proxy_mode")]
+    pub auto_proxy_mode: String,    // "smart" | "always" | "manual"
     pub preferred_encoder: String,  // "auto" | "h264_qsv" | "h264_amf" | "h264_nvenc" | "h264_mf" | "libopenh264"
     pub language: String,           // "en" | "hi"
     pub opt_in_crash_reports: bool, // strictly opt-in (default false)
@@ -19,6 +25,7 @@ impl AppSettings {
         Self {
             cache_dir: paths.data_dir.join("cache").to_string_lossy().to_string(),
             proxy_quality: "balanced-540p".to_string(),
+            auto_proxy_mode: default_auto_proxy_mode(),
             preferred_encoder: "auto".to_string(),
             language: "en".to_string(),
             opt_in_crash_reports: false,
@@ -52,6 +59,12 @@ pub fn load_app_settings(paths: &AppPaths) -> AppSettings {
                 "fast-360p" | "balanced-540p" | "crisp-720p"
             ) {
                 def.proxy_quality = parsed.proxy_quality;
+            }
+            if matches!(
+                parsed.auto_proxy_mode.as_str(),
+                "smart" | "always" | "manual"
+            ) {
+                def.auto_proxy_mode = parsed.auto_proxy_mode;
             }
             if !parsed.preferred_encoder.trim().is_empty() {
                 def.preferred_encoder = parsed.preferred_encoder;

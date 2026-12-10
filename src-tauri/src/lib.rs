@@ -326,14 +326,28 @@ async fn probe_media_batch(
 ) -> Result<Vec<Asset>, String> {
     let ffprobe = state.ffprobe_path.clone();
     tokio::task::spawn_blocking(move || {
-        let mut out = Vec::new();
-        for p in paths {
-            match probe_media_file(&ffprobe, &p) {
-                Ok(asset) => out.push(asset),
-                Err(e) => return Err(e),
+        if paths.len() <= 1 {
+            let mut out = Vec::with_capacity(paths.len());
+            for p in paths {
+                out.push(probe_media_file(&ffprobe, &p)?);
             }
+            return Ok(out);
         }
-        Ok(out)
+        std::thread::scope(|s| {
+            let handles: Vec<_> = paths
+                .iter()
+                .map(|p| {
+                    let fp = &ffprobe;
+                    s.spawn(move || probe_media_file(fp, p))
+                })
+                .collect();
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                let item = h.join().map_err(|_| "Probe thread panicked".to_string())??;
+                out.push(item);
+            }
+            Ok(out)
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -398,7 +412,7 @@ async fn get_waveform_peaks(
     bins_per_sec: Option<u32>,
 ) -> Result<WaveformData, String> {
     let wf_dir = state.cache_root.lock().unwrap().join("waveforms");
-    let sem = state.proxy_queue.thumb_semaphore();
+    let sem = state.proxy_queue.waveform_semaphore();
     generate_waveform_peaks(
         &state.ffmpeg_path,
         &wf_dir,
@@ -427,7 +441,7 @@ async fn rust_ffmpeg_preview_frame(
     time_sec: f64,
     max_w: u32,
 ) -> Result<tauri::ipc::Response, String> {
-    let sem = state.proxy_queue.thumb_semaphore();
+    let sem = state.proxy_queue.preview_semaphore();
     let bytes =
         extract_preview_frame_jpeg(&state.ffmpeg_path, &sem, &path, time_sec, max_w).await?;
     Ok(tauri::ipc::Response::new(bytes))

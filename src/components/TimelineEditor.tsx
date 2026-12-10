@@ -547,10 +547,10 @@ export function TimelineEditor({
         const thumbH = asset?.hasAudio ? Math.round(clipH * 0.6) : clipH;
 
         if (!isTextClip && isVideoTrack && asset && asset.type !== "audio" && clipW > 24) {
-          const thumbW = 48;
+          const thumbW = 72;
           const startSlot = Math.floor((drawStartPx - trueClipX) / thumbW);
           const endSlot = Math.ceil((drawEndPx - trueClipX) / thumbW);
-          for (let s = startSlot; s < endSlot && s < startSlot + 24; s++) {
+          for (let s = startSlot; s < endSlot && s < startSlot + 14; s++) {
             const tx = trueClipX + s * thumbW;
             const localTime = ((tx - trueClipX) / pxPerSec) * clip.speed + clip.in;
             const img = ensureThumb(asset, localTime);

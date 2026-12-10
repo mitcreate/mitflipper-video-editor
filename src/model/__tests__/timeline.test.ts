@@ -27,6 +27,7 @@ import {
   findSnapTarget,
   MIN_CLIP_TIMELINE_SEC,
   rippleDeleteOnTrack,
+  shouldAutoGenerateProxy,
   splitClipAt,
 } from "../timelineOps";
 
@@ -299,5 +300,31 @@ describe("Phase 1b timeline trim, split, ripple, and edge cases", () => {
       isPlaying: false,
     });
     expect(jumpedOffscreen).toBe(1100);
+  });
+
+  it("skips unnecessary auto-proxy transcoding for <=1080p browser-ready clips in smart mode", () => {
+    const webm1080 = makeVideoAsset("w1080", 544);
+    webm1080.path = "D:\\Download\\screen-mobilemic.webm";
+    expect(shouldAutoGenerateProxy(webm1080, "smart")).toBe(false);
+
+    const mp4_1080 = makeVideoAsset("m1080", 300);
+    mp4_1080.path = "C:\\Videos\\reel.mp4";
+    expect(shouldAutoGenerateProxy(mp4_1080, "smart")).toBe(false);
+
+    const uhd4k = makeVideoAsset("u4k", 120);
+    uhd4k.width = 3840;
+    uhd4k.height = 2160;
+    expect(shouldAutoGenerateProxy(uhd4k, "smart")).toBe(true);
+
+    const mkv1080 = makeVideoAsset("mkv1", 200);
+    mkv1080.path = "C:\\Videos\\capture.mkv";
+    expect(shouldAutoGenerateProxy(mkv1080, "smart")).toBe(true);
+
+    const highFps = makeVideoAsset("fps120", 60);
+    highFps.fps = 120;
+    expect(shouldAutoGenerateProxy(highFps, "smart")).toBe(true);
+
+    expect(shouldAutoGenerateProxy(webm1080, "always")).toBe(true);
+    expect(shouldAutoGenerateProxy(uhd4k, "manual")).toBe(false);
   });
 });

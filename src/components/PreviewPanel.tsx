@@ -187,12 +187,14 @@ export function PreviewPanel({
     hasTimelineClips,
     missingAssetIds,
     safeAreaOn,
+    shuttleRate,
   });
   renderCtxRef.current = {
     effectiveDoc,
     hasTimelineClips,
     missingAssetIds,
     safeAreaOn,
+    shuttleRate,
   };
 
   // Synchronous quality / draft sync before any effect runs
@@ -213,15 +215,20 @@ export function PreviewPanel({
 
     const tick = () => {
       if (stopped) return;
-      const { effectiveDoc: doc, hasTimelineClips: hasClips, missingAssetIds: missing, safeAreaOn: safe } =
-        renderCtxRef.current;
+      const {
+        effectiveDoc: doc,
+        hasTimelineClips: hasClips,
+        missingAssetIds: missing,
+        safeAreaOn: safe,
+        shuttleRate: rate,
+      } = renderCtxRef.current;
       const t = hasClips ? audioEngine.getMasterTimelineTime() : 0;
       const fps = Math.max(1, doc.settings.fps);
       const bucket = Math.floor(t * fps);
 
       if (bucket !== lastBucket) {
         lastBucket = bucket;
-        void comp.renderFrame(canvas, doc, t, true, missing, safe).then((telem) => {
+        void comp.renderFrame(canvas, doc, t, true, missing, safe, rate).then((telem) => {
           if (stopped) return;
           const now = performance.now();
           if (now - lastTelemetryPushMs >= 350) {

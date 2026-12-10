@@ -241,35 +241,28 @@ export function MediaBin({
                           Missing · Relink
                         </button>
                       ) : asset.type === "video" ? (
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded border ${
-                            status === "ready"
-                              ? "bg-emerald-950/60 text-emerald-300 border-emerald-800/60"
-                              : status === "error"
-                                ? "bg-red-950 text-red-300 border-red-800"
-                                : "bg-zinc-900 text-zinc-400 border-zinc-800"
-                          }`}
-                        >
-                          {status === "ready"
-                            ? "Proxy 540p"
-                            : status === "generating"
-                              ? `Proxy ${Math.round(prog?.progressPct ?? 0)}% ${prog?.speed ?? ""}`
-                              : status === "queued" || status === "pending"
-                                ? "Proxy queued"
-                                : status === "cancelled"
-                                  ? "Proxy cancelled"
-                                  : "Proxy error"}
-                        </span>
+                        <>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950/70 text-emerald-300 border border-emerald-800/70 font-medium">
+                            {status === "ready" ? "Ready · Proxy 540p" : "Ready"}
+                          </span>
+                          {(status === "generating" || status === "queued") && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-900 text-sky-300 border border-zinc-800">
+                              {status === "generating"
+                                ? `Proxy ${Math.round(prog?.progressPct ?? 0)}% ${prog?.speed ?? ""}`
+                                : "Proxy queued"}
+                            </span>
+                          )}
+                        </>
                       ) : (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-900 text-zinc-400 border border-zinc-800">
-                          {asset.type}
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800/60">
+                          Ready · {asset.type}
                         </span>
                       )}
                     </div>
                   </div>
                 </div>
 
-                {(status === "generating" || status === "queued" || status === "pending") &&
+                {(status === "generating" || status === "queued") &&
                   asset.type === "video" &&
                   !isMissing && (
                     <div className="flex items-center gap-2">
@@ -323,7 +316,7 @@ export function MediaBin({
                         A1
                       </button>
                     )}
-                    {(status === "cancelled" || status === "error") &&
+                    {(status === "pending" || status === "cancelled" || status === "error") &&
                       asset.type === "video" &&
                       !isMissing && (
                         <button
@@ -331,9 +324,10 @@ export function MediaBin({
                             e.stopPropagation();
                             onRetryProxy(asset);
                           }}
-                          className="text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-blue-300"
+                          title="Generate optional lightweight 540p CFR proxy for heavy scrubbing"
+                          className="text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-sky-300"
                         >
-                          Retry Proxy
+                          {status === "error" || status === "cancelled" ? "Retry Proxy" : "540p Proxy"}
                         </button>
                       )}
                   </div>

@@ -17,11 +17,20 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x00004000;
 
 pub fn new_cmd(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+pub fn new_bg_cmd(exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     cmd
 }
 
@@ -66,6 +75,8 @@ pub struct ProxyRuntimeConfig {
 pub struct ProxyQueue {
     state: Arc<(Mutex<QueueInner>, Condvar)>,
     thumb_sem: Arc<Semaphore>,
+    preview_sem: Arc<Semaphore>,
+    waveform_sem: Arc<Semaphore>,
 }
 
 struct QueueInner {
@@ -102,7 +113,9 @@ impl ProxyQueue {
 
         Self {
             state: pair,
-            thumb_sem: Arc::new(Semaphore::new(2)),
+            thumb_sem: Arc::new(Semaphore::new(4)),
+            preview_sem: Arc::new(Semaphore::new(2)),
+            waveform_sem: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -149,6 +162,14 @@ impl ProxyQueue {
 
     pub fn thumb_semaphore(&self) -> Arc<Semaphore> {
         Arc::clone(&self.thumb_sem)
+    }
+
+    pub fn preview_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.preview_sem)
+    }
+
+    pub fn waveform_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.waveform_sem)
     }
 }
 
@@ -347,7 +368,7 @@ fn worker_loop(
             },
         );
 
-        let child_res = new_cmd(&ffmpeg_path)
+        let child_res = new_bg_cmd(&ffmpeg_path)
             .args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -784,6 +805,72 @@ fn detect_packet_vfr(ffprobe: &Path, src_arg: &str) -> bool {
     (max - min) / median > 0.15
 }
 
+fn summarize_video_packets(packets: Option<&Vec<serde_json::Value>>) -> Option<(bool, Option<f64>)> {
+    let pkts = packets?;
+    let mut pts_list: Vec<f64> = Vec::new();
+    let mut durs: Vec<f64> = Vec::new();
+
+    for p in pkts {
+        if p["codec_type"].as_str() != Some("video") {
+            continue;
+        }
+        if let Some(pts) = p["pts_time"].as_str().and_then(|s| s.parse::<f64>().ok()) {
+            pts_list.push(pts);
+        }
+        if let Some(dur) = p["duration_time"].as_str().and_then(|s| s.parse::<f64>().ok()) {
+            if dur > 0.0 {
+                durs.push(dur);
+            }
+        }
+        if pts_list.len() >= 45 && durs.len() >= 35 {
+            break;
+        }
+    }
+
+    if pts_list.len() < 4 && durs.len() < 4 {
+        return None;
+    }
+
+    let est_fps = if pts_list.len() >= 3 {
+        let mut sorted_pts = pts_list.clone();
+        sorted_pts.sort_by(|a, b| a.total_cmp(b));
+        let span = sorted_pts.last().unwrap() - sorted_pts.first().unwrap();
+        if span > 0.0 {
+            Some(((sorted_pts.len() - 1) as f64) / span)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if durs.len() < 4 && pts_list.len() >= 5 {
+        let mut sorted_pts = pts_list;
+        sorted_pts.sort_by(|a, b| a.total_cmp(b));
+        durs = sorted_pts
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|&d| d > 0.0)
+            .collect();
+    }
+
+    let is_vfr = if durs.len() >= 4 {
+        durs.sort_by(|a, b| a.total_cmp(b));
+        let median = durs[durs.len() / 2];
+        if median > 0.0 {
+            let min = durs[0];
+            let max = durs[durs.len() - 1];
+            (max - min) / median > 0.15
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    Some((is_vfr, est_fps))
+}
+
 pub fn probe_media_file(ffprobe: &Path, raw_path: &str) -> Result<Asset, String> {
     let fs_path = to_fs_path(raw_path);
     if !fs_path.exists() {
@@ -802,18 +889,43 @@ pub fn probe_media_file(ffprobe: &Path, raw_path: &str) -> Result<Asset, String>
     let hash = fast_file_hash(raw_path)?;
     let src_arg = to_ffmpeg_arg(&fs_path);
 
-    let out = new_cmd(ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-show_format",
-            "-show_streams",
-            "-of",
-            "json",
-            &src_arg,
-        ])
-        .output()
-        .map_err(|e| format!("ffprobe failed: {e}"))?;
+    let is_image_ext = matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff"
+    );
+
+    // Run a single fast ffprobe invocation returning format, streams, and initial packet timing
+    let out = if is_image_ext {
+        new_cmd(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_format",
+                "-show_streams",
+                "-of",
+                "json",
+                &src_arg,
+            ])
+            .output()
+    } else {
+        new_cmd(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-read_intervals",
+                "%+#96",
+                "-show_format",
+                "-show_streams",
+                "-show_packets",
+                "-show_entries",
+                "format=duration,format_name:format_tags:stream=index,codec_type,width,height,r_frame_rate,avg_frame_rate,duration:stream_tags:stream_disposition:packet=codec_type,pts_time,duration_time",
+                "-of",
+                "json",
+                &src_arg,
+            ])
+            .output()
+    }
+    .map_err(|e| format!("ffprobe failed: {e}"))?;
 
     if !out.status.success() {
         return Err(format!(
@@ -832,11 +944,6 @@ pub fn probe_media_file(ffprobe: &Path, raw_path: &str) -> Result<Asset, String>
     let audio_stream = streams
         .iter()
         .find(|s| s["codec_type"].as_str() == Some("audio"));
-
-    let is_image_ext = matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff"
-    );
 
     let asset_type = if is_image_ext || (video_stream.is_some() && audio_stream.is_none() && json["format"]["format_name"].as_str().unwrap_or("").contains("image")) {
         "image"
@@ -897,9 +1004,14 @@ pub fn probe_media_file(ffprobe: &Path, raw_path: &str) -> Result<Asset, String>
         } else {
             false
         };
-        let packet_vfr = detect_packet_vfr(ffprobe, &src_arg);
+        let (packet_vfr, packet_fps) =
+            if let Some(summary) = summarize_video_packets(json["packets"].as_array()) {
+                summary
+            } else {
+                (detect_packet_vfr(ffprobe, &src_arg), None)
+            };
         if avg_fps <= 0.0 || avg_fps > 240.0 || r_fps > 240.0 {
-            if let Some(est) = estimate_packet_fps(ffprobe, &src_arg) {
+            if let Some(est) = packet_fps.or_else(|| estimate_packet_fps(ffprobe, &src_arg)) {
                 nominal = est;
             }
         }
@@ -962,10 +1074,10 @@ pub async fn generate_thumbnail_file(
     let is_image = asset_type == "image";
 
     let res = tokio::task::spawn_blocking(move || {
-        let mut cmd = new_cmd(&ffmpeg_c);
+        let mut cmd = new_bg_cmd(&ffmpeg_c);
         cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
         if !is_image {
-            cmd.args(["-ss", &format!("{time_sec:.3}")]);
+            cmd.args(["-noaccurate_seek", "-ss", &format!("{time_sec:.3}")]);
         }
         cmd.args([
             "-i",
@@ -1260,9 +1372,9 @@ pub async fn generate_waveform_peaks(
     let cache_c = cache_file.clone();
 
     tokio::task::spawn_blocking(move || -> Result<WaveformData, String> {
-        let sample_rate = 8000u32;
+        let sample_rate = 4000u32;
         let samples_per_bin = (sample_rate / bps).max(1) as usize;
-        let mut child = new_cmd(&ffmpeg_c)
+        let mut child = new_bg_cmd(&ffmpeg_c)
             .args([
                 "-y",
                 "-hide_banner",
@@ -1274,7 +1386,7 @@ pub async fn generate_waveform_peaks(
                 "-ac",
                 "1",
                 "-ar",
-                "8000",
+                "4000",
                 "-f",
                 "s16le",
                 "pipe:1",

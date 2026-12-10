@@ -34,6 +34,22 @@ interface ClipAudioCursor {
   nextTimelineSec: number;
 }
 
+interface StreamAudioEntry {
+  url: string;
+  el: HTMLAudioElement;
+  source: MediaElementAudioSourceNode;
+  clipGain: GainNode;
+  connectedTrackId: string | null;
+}
+
+interface ActiveStreamPlay {
+  clipKey: string;
+  trackId: string;
+  clip: Clip;
+  entry: StreamAudioEntry;
+  endTimelineSec: number;
+}
+
 function getPlayableUrlKey(asset: Asset, quality: PreviewQualityMode): {
   key: string;
   path: string;
@@ -260,6 +276,8 @@ export class AudioPlaybackEngine {
   private trackGains = new Map<string, GainNode>();
   private activeNodes = new Set<ScheduledAudioNode>();
   private audioBufferCache = new Map<string, Promise<AudioBuffer | null>>();
+  private streamPool = new Map<string, StreamAudioEntry>();
+  private activeStreams = new Map<string, ActiveStreamPlay>();
 
   private playing = false;
   private playbackRate = 1;
@@ -394,6 +412,14 @@ export class AudioPlaybackEngine {
       }
     }
     this.activeNodes.clear();
+    for (const st of this.activeStreams.values()) {
+      try {
+        st.entry.el.pause();
+      } catch {
+        // ignore pause errors
+      }
+    }
+    this.activeStreams.clear();
     this.clipCursors.clear();
   }
 
@@ -500,6 +526,22 @@ export class AudioPlaybackEngine {
       const nowT = this.getMasterTimelineTime();
       const projDur = getProjectDuration(project);
       if (nowT >= projDur && projDur > 0) return;
+
+      // Maintain active streaming audio elements (fades, volume, clip end boundary)
+      const ctxNow = this.ensureContext().currentTime;
+      for (const [k, st] of this.activeStreams.entries()) {
+        if (nowT >= st.endTimelineSec || nowT < st.clip.start - 0.1) {
+          try {
+            st.entry.el.pause();
+          } catch {
+            // ignore
+          }
+          this.activeStreams.delete(k);
+        } else {
+          const g = Math.max(0, evaluateAnimatedVolume(st.clip, nowT)) * computeClipFadeFactor(st.clip, nowT);
+          st.entry.clipGain.gain.setTargetAtTime(g, ctxNow, 0.03);
+        }
+      }
 
       const horizonT = nowT + 1.15 * Math.max(1, this.playbackRate);
       const assetsById = new Map(project.assets.map((a) => [a.id, a]));
@@ -614,8 +656,39 @@ export class AudioPlaybackEngine {
             } else {
               cursor.nextTimelineSec = sliceEndT;
             }
+          } else if (asset.type === "video") {
+            // Non-MP4 video (e.g. WebM Opus/Vorbis before or without proxy):
+            // stream via HTMLAudioElement + MediaElementAudioSourceNode in ~2 MB RAM (<50ms start)
+            // instead of fetching all 130+ MB into AudioContext.decodeAudioData!
+            const srcOffset = Math.max(0, clip.in + (winStartT - clip.start) * clip.speed);
+            if (!this.activeStreams.has(clipKey)) {
+              const entry = this.getOrCreateStreamEntry(clipKey, url, track.id, trackGain);
+              if (entry) {
+                const effRate = Math.max(0.25, Math.min(4, clip.speed * this.playbackRate));
+                entry.el.playbackRate = effRate;
+                (entry.el as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
+                const vol = Math.max(0, evaluateAnimatedVolume(clip, winStartT)) * computeClipFadeFactor(clip, winStartT);
+                entry.clipGain.gain.setValueAtTime(vol, this.ensureContext().currentTime);
+                if (Math.abs(entry.el.currentTime - srcOffset) > 0.18) {
+                  try {
+                    entry.el.currentTime = srcOffset;
+                  } catch {
+                    // ignore seek while loading
+                  }
+                }
+                void entry.el.play().catch(() => {});
+                this.activeStreams.set(clipKey, {
+                  clipKey,
+                  trackId: track.id,
+                  clip,
+                  entry,
+                  endTimelineSec: clipEnd,
+                });
+              }
+            }
+            cursor.nextTimelineSec = clipEnd;
           } else {
-            // Audio-only file (.mp3, .wav, .ogg, .flac) or non-MP4 fallback: schedule entire remaining clip span once
+            // Audio-only file (.mp3, .wav, .ogg, .flac): schedule bounded AudioBuffer once
             if (cursor.nextTimelineSec > winStartT + 0.01) continue;
             const fullBuf = await this.getFullDecodedAudioBuffer(url);
             if (gen !== this.playGeneration || !this.playing) return;
@@ -805,9 +878,75 @@ export class AudioPlaybackEngine {
     source.start(startWhen, offset, dur);
   }
 
+  private getOrCreateStreamEntry(
+    clipKey: string,
+    url: string,
+    trackId: string,
+    trackGain: GainNode
+  ): StreamAudioEntry | null {
+    if (typeof Audio === "undefined") return null;
+    const poolKey = `${clipKey}::${url}`;
+    const ctx = this.ensureContext();
+    let entry = this.streamPool.get(poolKey);
+    if (!entry) {
+      const el = new Audio();
+      el.crossOrigin = "anonymous";
+      el.preload = "auto";
+      el.src = url;
+      const source = ctx.createMediaElementSource(el);
+      const clipGain = ctx.createGain();
+      source.connect(clipGain);
+      entry = { url, el, source, clipGain, connectedTrackId: null };
+      this.streamPool.set(poolKey, entry);
+      while (this.streamPool.size > 4) {
+        const oldestKey = this.streamPool.keys().next().value;
+        if (!oldestKey) break;
+        const old = this.streamPool.get(oldestKey);
+        this.streamPool.delete(oldestKey);
+        if (old) {
+          try {
+            old.el.pause();
+            old.el.removeAttribute("src");
+            old.el.load();
+            old.source.disconnect();
+            old.clipGain.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } else {
+      this.streamPool.delete(poolKey);
+      this.streamPool.set(poolKey, entry);
+    }
+
+    if (entry.connectedTrackId !== trackId) {
+      try {
+        entry.clipGain.disconnect();
+      } catch {
+        // ignore
+      }
+      entry.clipGain.connect(trackGain);
+      entry.connectedTrackId = trackId;
+    }
+    return entry;
+  }
+
   public dispose(): void {
     this.pause();
     this.audioBufferCache.clear();
+    for (const s of this.streamPool.values()) {
+      try {
+        s.el.pause();
+        s.el.removeAttribute("src");
+        s.el.load();
+        s.source.disconnect();
+        s.clipGain.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    this.streamPool.clear();
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;

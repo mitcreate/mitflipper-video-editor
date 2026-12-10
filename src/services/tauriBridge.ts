@@ -533,6 +533,7 @@ export function listenAiJobProgress(
 export interface AppSettings {
   cacheDir: string;
   proxyQuality: string;
+  autoProxyMode: string;
   preferredEncoder: string;
   language: string;
   optInCrashReports: boolean;

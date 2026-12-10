@@ -296,3 +296,35 @@ export function computeFollowScrollLeft({
 
   return scrollLeft;
 }
+
+export type AutoProxyMode = "smart" | "always" | "manual";
+
+/**
+ * Determines whether a newly imported asset should automatically enqueue a
+ * background 540p transcode. In "smart" mode (default for fast 1-click ready
+ * imports), standard <=1080p browser-playable containers (.mp4/.webm/.mov/.m4v
+ * up to 60fps) play natively right away via WebCodecs / HTMLVideoElement, while
+ * heavy >1080p (2.7K/4K), >60fps, or unsupported formats (.mkv/.avi/.ts) get
+ * automatic background proxies.
+ */
+export function shouldAutoGenerateProxy(
+  asset: Pick<Asset, "type" | "width" | "height" | "fps" | "path">,
+  mode: string | undefined = "smart"
+): boolean {
+  if (asset.type !== "video" || mode === "manual") {
+    return false;
+  }
+  if (mode === "always") {
+    return true;
+  }
+  const longEdge = Math.max(asset.width || 0, asset.height || 0);
+  const shortEdge = Math.min(asset.width || 0, asset.height || 0);
+  if (longEdge > 1920 || shortEdge > 1080) {
+    return true;
+  }
+  if ((asset.fps || 0) > 60) {
+    return true;
+  }
+  const ext = asset.path.split(".").pop()?.toLowerCase() ?? "";
+  return !["mp4", "m4v", "mov", "webm"].includes(ext);
+}

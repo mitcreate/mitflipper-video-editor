@@ -36,6 +36,7 @@ export type DecodeModeLabel =
   | "idle"
   | "webcodecs-proxy"
   | "webcodecs-original"
+  | "html-video"
   | "ffmpeg-fallback"
   | "image";
 
@@ -111,8 +112,18 @@ class VideoDecoderSlot {
     key: string;
   } | null = null;
 
+  private htmlVideo: HTMLVideoElement | null = null;
+  private htmlVideoUrl = "";
+  private htmlVideoReady = false;
+  private htmlLoadPromise: Promise<boolean> | null = null;
+  private htmlSeekInFlight = false;
+  private htmlFailedUrls = new Set<string>();
+
   public isDecoderActive(): boolean {
-    return this.decoder !== null && this.decoder.state === "configured";
+    return (
+      (this.decoder !== null && this.decoder.state === "configured") ||
+      (this.htmlVideo !== null && !this.htmlVideo.paused && this.htmlVideoReady)
+    );
   }
 
   public isCodecUnsupported(codec: string): boolean {
@@ -130,8 +141,36 @@ class VideoDecoderSlot {
     this.frames = [];
   }
 
+  public pauseHtmlVideo(): void {
+    if (this.htmlVideo && !this.htmlVideo.paused) {
+      try {
+        this.htmlVideo.pause();
+      } catch {
+        // ignore pause errors
+      }
+    }
+  }
+
+  public releaseHtmlVideo(): void {
+    this.pauseHtmlVideo();
+    this.htmlVideoUrl = "";
+    this.htmlVideoReady = false;
+    this.htmlLoadPromise = null;
+    this.htmlSeekInFlight = false;
+    if (this.htmlVideo) {
+      try {
+        this.htmlVideo.removeAttribute("src");
+        this.htmlVideo.load();
+      } catch {
+        // ignore cleanup errors
+      }
+      this.htmlVideo = null;
+    }
+  }
+
   public releaseDecoder(): void {
     this.generation++;
+    this.pauseHtmlVideo();
     this.clearDecodedFrames();
     this.configKey = "";
     this.activeUrl = "";
@@ -153,6 +192,7 @@ class VideoDecoderSlot {
   public releaseAll(): void {
     this.closed = true;
     this.releaseDecoder();
+    this.releaseHtmlVideo();
     if (this.ffmpegFrame) {
       this.ffmpegFrame.bitmap.close();
       this.ffmpegFrame = null;
@@ -495,6 +535,141 @@ class VideoDecoderSlot {
 
     return this.ffmpegFrame?.bitmap ?? null;
   }
+
+  public async getHtmlVideoDrawable(
+    url: string,
+    sourceTimeSec: number,
+    isPlaying: boolean,
+    playbackRate: number
+  ): Promise<HTMLVideoElement | null> {
+    if (typeof document === "undefined" || this.htmlFailedUrls.has(url)) {
+      return null;
+    }
+    if (!this.htmlVideo) {
+      const v = document.createElement("video");
+      v.muted = true;
+      v.playsInline = true;
+      v.preload = "auto";
+      v.crossOrigin = "anonymous";
+      v.addEventListener("error", () => {
+        if (this.htmlVideoUrl) {
+          this.htmlFailedUrls.add(this.htmlVideoUrl);
+        }
+        this.htmlVideoReady = false;
+      });
+      this.htmlVideo = v;
+    }
+
+    const video = this.htmlVideo;
+    if (this.htmlVideoUrl !== url) {
+      this.htmlVideoUrl = url;
+      this.htmlVideoReady = false;
+      this.htmlSeekInFlight = false;
+      video.src = url;
+      video.load();
+      this.htmlLoadPromise = new Promise<boolean>((resolve) => {
+        let settled = false;
+        const done = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          vCleanup();
+          this.htmlVideoReady = ok;
+          resolve(ok);
+        };
+        const onReady = () => done(true);
+        const onErr = () => done(false);
+        const vCleanup = () => {
+          video.removeEventListener("loadeddata", onReady);
+          video.removeEventListener("canplay", onReady);
+          video.removeEventListener("error", onErr);
+        };
+        if (video.readyState >= 2) {
+          done(true);
+          return;
+        }
+        video.addEventListener("loadeddata", onReady, { once: true });
+        video.addEventListener("canplay", onReady, { once: true });
+        video.addEventListener("error", onErr, { once: true });
+        setTimeout(() => done(video.readyState >= 2), 260);
+      });
+    }
+
+    if (!this.htmlVideoReady && this.htmlLoadPromise) {
+      await Promise.race([
+        this.htmlLoadPromise,
+        new Promise<void>((r) => setTimeout(r, isPlaying ? 40 : 220)),
+      ]);
+      if (video.readyState >= 2) {
+        this.htmlVideoReady = true;
+      }
+    }
+
+    if (!this.htmlVideoReady || this.htmlFailedUrls.has(url) || video.readyState < 2) {
+      return null;
+    }
+
+    const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Number.POSITIVE_INFINITY;
+    const targetSec = Math.min(Math.max(0, sourceTimeSec), Math.max(0, dur - 0.01));
+
+    if (isPlaying && playbackRate > 0) {
+      const clampedRate = Math.max(0.1, Math.min(8, playbackRate));
+      if (Math.abs(video.playbackRate - clampedRate) > 0.02) {
+        video.playbackRate = clampedRate;
+      }
+      if (!this.htmlSeekInFlight && Math.abs(video.currentTime - targetSec) > 0.28) {
+        this.htmlSeekInFlight = true;
+        const onSeeked = () => {
+          this.htmlSeekInFlight = false;
+        };
+        video.addEventListener("seeked", onSeeked, { once: true });
+        setTimeout(() => {
+          this.htmlSeekInFlight = false;
+        }, 450);
+        try {
+          video.currentTime = targetSec;
+        } catch {
+          this.htmlSeekInFlight = false;
+        }
+      }
+      if (video.paused && !video.ended) {
+        void video.play().catch(() => {});
+      }
+      return video.readyState >= 2 ? video : null;
+    }
+
+    // Paused, scrubbing, or reverse shuttle: keep paused and seek cleanly
+    if (!video.paused) {
+      try {
+        video.pause();
+      } catch {
+        // ignore
+      }
+    }
+    if (Math.abs(video.currentTime - targetSec) > 0.035) {
+      await new Promise<void>((resolve) => {
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          video.removeEventListener("seeked", finish);
+          resolve();
+        };
+        video.addEventListener("seeked", finish, { once: true });
+        try {
+          video.currentTime = targetSec;
+        } catch {
+          finish();
+          return;
+        }
+        setTimeout(finish, 180);
+      });
+    }
+
+    if (video.seeking || video.readyState < 2) {
+      return null;
+    }
+    return video;
+  }
 }
 
 export class VideoCompositorEngine {
@@ -525,6 +700,7 @@ export class VideoCompositorEngine {
     isPlaying: boolean;
     missingAssetIds: Set<string>;
     drawSafeArea: boolean;
+    shuttleRate: number;
     resolve: (t: CompositorTelemetry) => void;
   } | null = null;
 
@@ -633,7 +809,8 @@ export class VideoCompositorEngine {
     slot: VideoDecoderSlot,
     layer: ActiveTrackClip,
     renderWidth: number,
-    isPlaying: boolean
+    isPlaying: boolean,
+    shuttleRate: number
   ): Promise<{
     drawable: CanvasImageSource | null;
     srcW: number;
@@ -661,6 +838,7 @@ export class VideoCompositorEngine {
 
     const idx = await sharedMp4Cache.getIndex(url);
     if (idx && idx.video && !slot.isCodecUnsupported(idx.video.codec)) {
+      slot.pauseHtmlVideo();
       const frame = await slot.getFrameForMp4(
         url,
         idx.video,
@@ -684,8 +862,25 @@ export class VideoCompositorEngine {
       };
     }
 
-    // Fallback: Original non-MP4 (e.g. WebM/MKV) or unsupported codec
+    // Native hardware <video> path for WebM (VP8/VP9/AV1), MOV, or non-indexed MP4
+    // so 1080p clips play immediately after import at 30+ fps with no proxy wait.
     slot.releaseDecoder();
+    const htmlVid = await slot.getHtmlVideoDrawable(
+      url,
+      layer.sourceTimeSec,
+      isPlaying,
+      layer.clip.speed * shuttleRate
+    );
+    if (htmlVid) {
+      return {
+        drawable: htmlVid,
+        srcW: htmlVid.videoWidth || layer.asset.width,
+        srcH: htmlVid.videoHeight || layer.asset.height,
+        mode: "html-video",
+      };
+    }
+
+    // Final fallback: FFmpeg single JPEG decode (exotic MKV/AVI codecs or slow unindexed paused seek)
     const bmp = await slot.getFfmpegFallbackBitmap(
       layer.asset.path,
       layer.sourceTimeSec,
@@ -705,7 +900,8 @@ export class VideoCompositorEngine {
     timelineSec: number,
     isPlaying: boolean,
     missingAssetIds: Set<string>,
-    drawSafeArea: boolean
+    drawSafeArea: boolean,
+    shuttleRate = 1
   ): Promise<CompositorTelemetry> {
     if (this.rendering) {
       return new Promise((resolve) => {
@@ -719,6 +915,7 @@ export class VideoCompositorEngine {
           isPlaying,
           missingAssetIds,
           drawSafeArea,
+          shuttleRate,
           resolve,
         };
       });
@@ -731,7 +928,8 @@ export class VideoCompositorEngine {
       timelineSec,
       isPlaying,
       missingAssetIds,
-      drawSafeArea
+      drawSafeArea,
+      shuttleRate
     ).finally(async () => {
       try {
         while (this.queuedRender) {
@@ -743,7 +941,8 @@ export class VideoCompositorEngine {
             next.timelineSec,
             next.isPlaying,
             next.missingAssetIds,
-            next.drawSafeArea
+            next.drawSafeArea,
+            next.shuttleRate
           );
           next.resolve(telem);
         }
@@ -759,7 +958,8 @@ export class VideoCompositorEngine {
     timelineSec: number,
     isPlaying: boolean,
     missingAssetIds: Set<string>,
-    drawSafeArea: boolean
+    drawSafeArea: boolean,
+    shuttleRate = 1
   ): Promise<CompositorTelemetry> {
     const startMs = performance.now();
     const scale = this.draftCtrl.getScale(this.draftSetting);
@@ -787,7 +987,7 @@ export class VideoCompositorEngine {
 
     const resolved = await Promise.all(
       layers.slice(0, 2).map((layer, i) =>
-        this.decodeLayerDrawable(this.slots[i], layer, cw, isPlaying)
+        this.decodeLayerDrawable(this.slots[i], layer, cw, isPlaying, shuttleRate)
       )
     );
 

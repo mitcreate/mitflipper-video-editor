@@ -52,6 +52,7 @@ import {
   buildClipboardFromSelection,
   CopiedClipItem,
   findClipsAtPlayhead,
+  shouldAutoGenerateProxy,
 } from "./model/timelineOps";
 import {
   AppSettings,
@@ -142,6 +143,8 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showFirstRun, setShowFirstRun] = useState(false);
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const appSettingsRef = useRef<AppSettings | null>(null);
+  appSettingsRef.current = appSettings;
   const [proxyProgress, setProxyProgress] = useState<Record<string, ProxyProgressEvent>>({});
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [isProbing, setIsProbing] = useState(false);
@@ -284,8 +287,9 @@ export default function App() {
         setSelectedAssetId(probed[0].id);
 
         const targetFps = projectRef.current.settings.fps;
+        const autoMode = appSettingsRef.current?.autoProxyMode ?? "smart";
         for (const asset of probed) {
-          if (asset.type === "video") {
+          if (shouldAutoGenerateProxy(asset, autoMode)) {
             setProxyProgress((prev) => ({
               ...prev,
               [asset.id]: {
@@ -298,7 +302,7 @@ export default function App() {
                 error: null,
               },
             }));
-            await enqueueProxyJob(asset, targetFps);
+            void enqueueProxyJob(asset, targetFps);
           }
         }
       } catch (e) {
@@ -715,8 +719,8 @@ export default function App() {
         return next;
       });
 
-      if (probed.type === "video") {
-        await enqueueProxyJob(
+      if (shouldAutoGenerateProxy(probed, appSettingsRef.current?.autoProxyMode ?? "smart")) {
+        void enqueueProxyJob(
           { ...probed, id: asset.id },
           projectRef.current.settings.fps
         );
@@ -876,6 +880,18 @@ export default function App() {
             void cancelProxyJob(assetId);
           }}
           onRetryProxy={(asset) => {
+            setProxyProgress((prev) => ({
+              ...prev,
+              [asset.id]: {
+                assetId: asset.id,
+                status: "queued",
+                progressPct: 0,
+                speed: "",
+                proxyPath: null,
+                duration: null,
+                error: null,
+              },
+            }));
             void enqueueProxyJob(asset, project.settings.fps);
           }}
           onRemoveAsset={(asset) => {
