@@ -31,9 +31,11 @@ import {
   collectSnapPoints,
   computeFollowScrollLeft,
   computeTrimmedClip,
+  findAdjacentEditPoint,
   findNonOverlappingInsertStart,
   findSnapTarget,
   MIN_CLIP_TIMELINE_SEC,
+  parseTimecodeInput,
   rippleDeleteOnTrack,
   shouldAutoGenerateProxy,
   splitClipAt,
@@ -471,5 +473,34 @@ describe("Phase 1b timeline trim, split, ripple, and edge cases", () => {
     expect(p.markers).toHaveLength(3);
     p = history.execute(p, new RemoveMarkerCommand(p.markers[1].id));
     expect(p.markers).toHaveLength(2);
+  });
+
+  it("jumps accurately across clip boundaries and markers and parses timecode inputs", () => {
+    const history = new CommandHistory();
+    let p = createNewProject("JumpNav", "16:9", 60);
+    const asset = makeVideoAsset("jn1", 20);
+    p = history.execute(p, new AddAssetsCommand([asset]));
+    p = history.execute(p, new DropAssetClipCommand("v1", asset, 0));
+    p = history.execute(p, new SplitClipsCommand([p.tracks.find((t) => t.id === "v1")!.clips[0].id], 7.5));
+    p = history.execute(p, new AddMarkerCommand(14.0, "Beat", "#10b981"));
+
+    // Forward jumps from 0 -> 7.5 (cut) -> 14.0 (marker) -> 20.0 (end)
+    expect(findAdjacentEditPoint(p, 0, 1)).toBeCloseTo(7.5, 3);
+    expect(findAdjacentEditPoint(p, 7.5, 1)).toBeCloseTo(14.0, 3);
+    expect(findAdjacentEditPoint(p, 14.0, 1)).toBeCloseTo(20.0, 3);
+    expect(findAdjacentEditPoint(p, 20.0, 1)).toBeCloseTo(20.0, 3);
+
+    // Backward jumps from 20 -> 14.0 -> 7.5 -> 0
+    expect(findAdjacentEditPoint(p, 20.0, -1)).toBeCloseTo(14.0, 3);
+    expect(findAdjacentEditPoint(p, 14.0, -1)).toBeCloseTo(7.5, 3);
+    expect(findAdjacentEditPoint(p, 7.5, -1)).toBe(0);
+    expect(findAdjacentEditPoint(p, 0, -1)).toBe(0);
+
+    // Timecode parser handles seconds, mm:ss.d, hh:mm:ss, and rejects invalid text
+    expect(parseTimecodeInput("95.5")).toBe(95.5);
+    expect(parseTimecodeInput("1:35")).toBe(95);
+    expect(parseTimecodeInput("1:02:05.5")).toBeCloseTo(3725.5, 3);
+    expect(parseTimecodeInput("")).toBeNull();
+    expect(parseTimecodeInput("abc")).toBeNull();
   });
 });

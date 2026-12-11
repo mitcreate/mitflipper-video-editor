@@ -55,6 +55,7 @@ import {
 import {
   buildClipboardFromSelection,
   CopiedClipItem,
+  findAdjacentEditPoint,
   findClipsAtPlayhead,
   shouldAutoGenerateProxy,
 } from "./model/timelineOps";
@@ -570,12 +571,44 @@ export default function App() {
     });
   }, []);
 
-  const handleStepFrame = useCallback((deltaFrames: number) => {
+  const seekPlayheadExact = useCallback((sec: number) => {
+    const total = getProjectDuration(previewDocRef.current);
+    const maxBound = total > 0 ? total : Number.POSITIVE_INFINITY;
+    const clamped = Math.max(0, Math.min(maxBound, Number(sec.toFixed(6))));
     setIsPlaying(false);
     setShuttleRate(1);
-    const step = deltaFrames / projectRef.current.settings.fps;
-    setPlayheadSec((p) => Math.max(0, Number((p + step).toFixed(6))));
+    playheadRef.current = clamped;
+    audioEngineRef.current?.seek(clamped);
+    setPlayheadSec(clamped);
   }, []);
+
+  const handleStepFrame = useCallback(
+    (deltaFrames: number) => {
+      const fps = Math.max(1, projectRef.current.settings.fps);
+      const step = deltaFrames / fps;
+      seekPlayheadExact(playheadRef.current + step);
+    },
+    [seekPlayheadExact]
+  );
+
+  const handleSeekBySeconds = useCallback(
+    (deltaSec: number) => {
+      seekPlayheadExact(playheadRef.current + deltaSec);
+    },
+    [seekPlayheadExact]
+  );
+
+  const handleJumpEditPoint = useCallback(
+    (dir: -1 | 1) => {
+      const target = findAdjacentEditPoint(
+        previewDocRef.current,
+        playheadRef.current,
+        dir
+      );
+      seekPlayheadExact(target);
+    },
+    [seekPlayheadExact]
+  );
 
   const handleZoomFit = useCallback(() => {
     const dur = getProjectDuration(projectRef.current);
@@ -610,6 +643,12 @@ export default function App() {
         } else if (key === "v" && !inInput) {
           e.preventDefault();
           handlePaste();
+        } else if (e.key === "ArrowLeft" && !inInput) {
+          e.preventDefault();
+          handleJumpEditPoint(-1);
+        } else if (e.key === "ArrowRight" && !inInput) {
+          e.preventDefault();
+          handleJumpEditPoint(1);
         }
         return;
       }
@@ -657,6 +696,18 @@ export default function App() {
         e.preventDefault();
         setMarkInSec(null);
         setMarkOutSec(null);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        seekPlayheadExact(0);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        seekPlayheadExact(getProjectDuration(previewDocRef.current));
+      } else if (e.shiftKey && e.key === "ArrowLeft") {
+        e.preventDefault();
+        handleSeekBySeconds(-5);
+      } else if (e.shiftKey && e.key === "ArrowRight") {
+        e.preventDefault();
+        handleSeekBySeconds(5);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         handleStepFrame(-1);
@@ -696,6 +747,9 @@ export default function App() {
     handlePaste,
     handleTogglePlay,
     handleStepFrame,
+    handleSeekBySeconds,
+    handleJumpEditPoint,
+    seekPlayheadExact,
     handleSplitAtPlayhead,
     handleDeleteSelected,
     runCommand,
@@ -1015,13 +1069,9 @@ export default function App() {
           onTogglePerfOverlay={() => setShowPerfOverlay((s) => !s)}
           onTogglePlay={handleTogglePlay}
           onStepFrame={handleStepFrame}
-          onSeekTimeline={(sec) => {
-            const clamped = Math.max(0, sec);
-            setIsPlaying(false);
-            setShuttleRate(1);
-            audioEngineRef.current?.seek(clamped);
-            setPlayheadSec(clamped);
-          }}
+          onSeekBySeconds={handleSeekBySeconds}
+          onJumpEditPoint={handleJumpEditPoint}
+          onSeekTimeline={seekPlayheadExact}
         />
 
         <PropertiesPanel

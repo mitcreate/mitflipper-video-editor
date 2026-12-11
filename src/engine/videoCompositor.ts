@@ -649,7 +649,7 @@ class VideoDecoderSlot {
         // ignore
       }
     }
-    if (Math.abs(video.currentTime - targetSec) > 0.035) {
+    if (Math.abs(video.currentTime - targetSec) > 0.004) {
       await new Promise<void>((resolve) => {
         let finished = false;
         const finish = () => {
@@ -665,7 +665,7 @@ class VideoDecoderSlot {
           finish();
           return;
         }
-        setTimeout(finish, 180);
+        setTimeout(finish, 550);
       });
     }
 

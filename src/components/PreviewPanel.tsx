@@ -1,15 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  ChevronLeft,
+  ChevronRight,
+  FastForward,
   Monitor,
   Pause,
   Play,
+  Rewind,
   Shield,
   SkipBack,
   SkipForward,
   Volume2,
   VolumeX,
 } from "lucide-react";
+import { parseTimecodeInput } from "../model/timelineOps";
 import { AudioPlaybackEngine } from "../engine/audioEngine";
 import {
   DraftModeSetting,
@@ -51,6 +56,8 @@ interface PreviewPanelProps {
   onTogglePlay: () => void;
   onStepFrame: (deltaFrames: number) => void;
   onSeekTimeline: (sec: number) => void;
+  onSeekBySeconds?: (deltaSec: number) => void;
+  onJumpEditPoint?: (dir: -1 | 1) => void;
 }
 
 function formatClock(sec: number): string {
@@ -82,6 +89,8 @@ export function PreviewPanel({
   onTogglePlay,
   onStepFrame,
   onSeekTimeline,
+  onSeekBySeconds,
+  onJumpEditPoint,
 }: PreviewPanelProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -97,6 +106,8 @@ export function PreviewPanel({
   });
   const [safeAreaOn, setSafeAreaOn] = useState(true);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [editingTimecode, setEditingTimecode] = useState(false);
+  const [timecodeDraft, setTimecodeDraft] = useState("");
   const [telemetry, setTelemetry] = useState<CompositorTelemetry>({
     fps: 0,
     targetFps: project.settings.fps,
@@ -440,13 +451,35 @@ export function PreviewPanel({
         </div>
       </div>
 
-      <div className="px-3 py-1.5 border-t border-zinc-800 bg-zinc-900/90 flex items-center gap-2 text-xs shrink-0">
+      <div className="px-3 py-1.5 border-t border-zinc-800 bg-zinc-900/90 flex items-center gap-1.5 text-xs shrink-0">
         <button
-          onClick={() => onStepFrame(-1)}
-          title="Previous Frame (Left Arrow)"
+          onClick={() => (onJumpEditPoint ? onJumpEditPoint(-1) : onSeekTimeline(0))}
+          title="Jump to Previous Cut / Start (Ctrl+Left)"
           className="p-1.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
         >
           <SkipBack className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          onClick={(e) => {
+            const step = e.shiftKey ? -1 : e.altKey ? -15 : -5;
+            if (onSeekBySeconds) onSeekBySeconds(step);
+            else onSeekTimeline(Math.max(0, playheadSec + step));
+          }}
+          title="Back 5s (Shift+Left · Shift+Click -1s · Alt+Click -15s)"
+          className="px-1.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center gap-0.5 text-[10px] font-mono"
+        >
+          <Rewind className="w-3 h-3 text-cyan-300" />
+          <span>5s</span>
+        </button>
+
+        <button
+          onClick={() => onStepFrame(-1)}
+          title="Previous Frame (Left Arrow)"
+          className="px-1 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center text-[10px] font-mono"
+        >
+          <ChevronLeft className="w-3.5 h-3.5" />
+          <span className="pr-0.5">1f</span>
         </button>
 
         <button
@@ -465,6 +498,28 @@ export function PreviewPanel({
         <button
           onClick={() => onStepFrame(1)}
           title="Next Frame (Right Arrow)"
+          className="px-1 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center text-[10px] font-mono"
+        >
+          <span className="pl-0.5">1f</span>
+          <ChevronRight className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          onClick={(e) => {
+            const step = e.shiftKey ? 1 : e.altKey ? 15 : 5;
+            if (onSeekBySeconds) onSeekBySeconds(step);
+            else onSeekTimeline(Math.min(maxDur, playheadSec + step));
+          }}
+          title="Forward 5s (Shift+Right · Shift+Click +1s · Alt+Click +15s)"
+          className="px-1.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center gap-0.5 text-[10px] font-mono"
+        >
+          <span>5s</span>
+          <FastForward className="w-3 h-3 text-cyan-300" />
+        </button>
+
+        <button
+          onClick={() => (onJumpEditPoint ? onJumpEditPoint(1) : onSeekTimeline(maxDur))}
+          title="Jump to Next Cut / End (Ctrl+Right)"
           className="p-1.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
         >
           <SkipForward className="w-3.5 h-3.5" />
@@ -477,7 +532,7 @@ export function PreviewPanel({
           step={1 / project.settings.fps}
           value={Math.min(maxDur, playheadSec)}
           onChange={(e) => onSeekTimeline(Number(e.target.value))}
-          className="flex-1 accent-blue-500"
+          className="flex-1 accent-blue-500 min-w-[60px]"
         />
 
         <div className="flex items-center gap-1.5 shrink-0" title="Master Output Volume">
@@ -518,9 +573,39 @@ export function PreviewPanel({
           />
         </div>
 
-        <span className="font-mono text-[11px] text-zinc-300 w-24 text-right">
-          {formatClock(playheadSec)} / {formatClock(projectDurationSec)}
-        </span>
+        {editingTimecode ? (
+          <input
+            autoFocus
+            value={timecodeDraft}
+            onChange={(e) => setTimecodeDraft(e.target.value)}
+            onBlur={() => setEditingTimecode(false)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                setEditingTimecode(false);
+              } else if (e.key === "Enter") {
+                const parsed = parseTimecodeInput(timecodeDraft);
+                if (parsed !== null) {
+                  onSeekTimeline(Math.min(maxDur, parsed));
+                }
+                setEditingTimecode(false);
+              }
+            }}
+            placeholder="m:ss"
+            title="Enter time (e.g. 1:30 or 90) and press Enter"
+            className="w-24 px-1.5 py-0.5 rounded bg-zinc-950 border border-blue-500 font-mono text-[11px] text-zinc-100 text-right focus:outline-none"
+          />
+        ) : (
+          <button
+            onClick={() => {
+              setTimecodeDraft(formatClock(playheadSec));
+              setEditingTimecode(true);
+            }}
+            title="Click to jump directly to a timestamp (e.g. 1:30)"
+            className="font-mono text-[11px] text-zinc-300 hover:text-blue-300 px-1 py-0.5 rounded hover:bg-zinc-800 shrink-0 text-right"
+          >
+            {formatClock(playheadSec)} / {formatClock(projectDurationSec > 0 ? projectDurationSec : maxDur)}
+          </button>
+        )}
       </div>
     </section>
   );

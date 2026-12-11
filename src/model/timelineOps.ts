@@ -502,3 +502,71 @@ export function shouldAutoGenerateProxy(
   const ext = asset.path.split(".").pop()?.toLowerCase() ?? "";
   return !["mp4", "m4v", "mov", "webm"].includes(ext);
 }
+
+/**
+ * Finds the nearest cut/clip edge, marker, start (0), or end boundary strictly
+ * before (dir = -1) or after (dir = 1) `currentSec`.
+ */
+export function findAdjacentEditPoint(
+  project: ProjectDocument,
+  currentSec: number,
+  dir: -1 | 1
+): number {
+  const pts = new Set<number>([0]);
+  let maxEnd = 0;
+  for (const track of project.tracks) {
+    for (const clip of track.clips) {
+      const end = clip.start + getClipTimelineDuration(clip);
+      pts.add(Number(Math.max(0, clip.start).toFixed(4)));
+      pts.add(Number(Math.max(0, end).toFixed(4)));
+      if (end > maxEnd) maxEnd = end;
+    }
+  }
+  for (const m of project.markers ?? []) {
+    if (m.time >= 0) pts.add(Number(m.time.toFixed(4)));
+    if (m.time > maxEnd) maxEnd = m.time;
+  }
+  for (const cap of project.captions ?? []) {
+    pts.add(Number(Math.max(0, cap.start).toFixed(4)));
+    pts.add(Number(Math.max(0, cap.end).toFixed(4)));
+    if (cap.end > maxEnd) maxEnd = cap.end;
+  }
+  if (maxEnd > 0) pts.add(Number(maxEnd.toFixed(4)));
+
+  const sorted = Array.from(pts).sort((a, b) => a - b);
+  const tol = 0.025;
+  if (dir < 0) {
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      if (sorted[i] < currentSec - tol) return sorted[i];
+    }
+    return 0;
+  }
+  for (let i = 0; i < sorted.length; i++) {
+    if (sorted[i] > currentSec + tol) return sorted[i];
+  }
+  return maxEnd > 0 ? Number(maxEnd.toFixed(4)) : Math.max(0, currentSec);
+}
+
+/**
+ * Parses seconds ("95.5"), mm:ss ("1:35.5"), or hh:mm:ss ("0:01:35") strings.
+ */
+export function parseTimecodeInput(raw: string): number | null {
+  const cleaned = raw.trim();
+  if (!cleaned) return null;
+  if (/^\d+(\.\d+)?$/.test(cleaned)) {
+    const val = Number(cleaned);
+    return Number.isFinite(val) ? Math.max(0, val) : null;
+  }
+  const parts = cleaned.split(":").map((p) => p.trim());
+  if (parts.some((p) => !/^\d+(\.\d+)?$/.test(p))) return null;
+  if (parts.length === 2) {
+    return Math.max(0, Number(parts[0]) * 60 + Number(parts[1]));
+  }
+  if (parts.length === 3) {
+    return Math.max(
+      0,
+      Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2])
+    );
+  }
+  return null;
+}

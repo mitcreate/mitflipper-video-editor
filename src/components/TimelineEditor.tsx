@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Lock, Unlock, Volume2, VolumeX } from "lucide-react";
+import { ChevronLeft, ChevronRight, Crosshair, Lock, Unlock, Volume2, VolumeX } from "lucide-react";
 import {
   Asset,
   Clip,
@@ -108,6 +108,11 @@ interface TimelineEditorProps {
 
 type DragInteraction =
   | { kind: "scrub" }
+  | {
+      kind: "pan";
+      startMouseX: number;
+      origScrollLeft: number;
+    }
   | {
       kind: "marker";
       markerId: string;
@@ -881,6 +886,17 @@ export function TimelineEditor({
     const localX = e.clientX - rect.left;
     const localY = e.clientY - rect.top;
 
+    // Middle-mouse drag OR Shift+drag on empty/tracks pans timeline horizontally
+    if (e.button === 1 || (e.button === 2 && localY >= RULER_H)) {
+      dragRef.current = {
+        kind: "pan",
+        startMouseX: localX,
+        origScrollLeft: scrollLeftRef.current,
+      };
+      setCursorStyle("grabbing");
+      return;
+    }
+
     // Click on ruler -> right/alt click removes marker, click/drag marker moves or seeks, else scrub playhead
     if (localY < RULER_H) {
       const hitMarker = (project.markers ?? []).find(
@@ -1035,6 +1051,16 @@ export function TimelineEditor({
       return;
     }
 
+    if (drag.kind === "pan") {
+      const clamped = Math.min(
+        maxScrollLeft,
+        Math.max(0, drag.origScrollLeft - (localX - drag.startMouseX))
+      );
+      scrollLeftRef.current = clamped;
+      setScrollLeft(clamped);
+      return;
+    }
+
     if (drag.kind === "scrub") {
       const raw = timeFromX(localX);
       const snaps = collectSnapPoints(project, playheadSec);
@@ -1168,6 +1194,11 @@ export function TimelineEditor({
     dragRef.current = null;
     setSnapLineSec(null);
     if (!drag) return;
+
+    if (drag.kind === "pan") {
+      setCursorStyle("default");
+      return;
+    }
 
     if (drag.kind === "marker") {
       if (drag.moved && Math.abs(drag.previewTimeSec - drag.origTime) > 0.005) {
@@ -1334,9 +1365,42 @@ export function TimelineEditor({
         </div>
       </div>
 
-      {/* Lightweight Horizontal Scrollbar */}
-      <div className="h-3.5 bg-zinc-900 border-t border-zinc-800 flex items-center shrink-0">
-        <div style={{ width: `${HEADER_W}px` }} className="shrink-0 h-full border-r border-zinc-800" />
+      {/* Interactive Horizontal Pan & Scrollbar Strip */}
+      <div className="h-5 bg-zinc-900 border-t border-zinc-800 flex items-center shrink-0">
+        <div
+          style={{ width: `${HEADER_W}px` }}
+          className="shrink-0 h-full border-r border-zinc-800 px-2 flex items-center justify-between text-[10px] text-zinc-500 font-mono"
+        >
+          <span>Scroll / Pan</span>
+          <button
+            onClick={() => {
+              const target = Math.max(
+                0,
+                Math.min(maxScrollLeft, playheadSec * pxPerSec - viewportSize.w * 0.25)
+              );
+              scrollLeftRef.current = target;
+              setScrollLeft(target);
+            }}
+            title="Center Timeline View on Playhead"
+            className="p-0.5 rounded hover:bg-zinc-800 text-cyan-400"
+          >
+            <Crosshair className="w-3 h-3" />
+          </button>
+        </div>
+
+        <button
+          onClick={() => {
+            const next = Math.max(0, scrollLeftRef.current - Math.max(120, viewportSize.w * 0.35));
+            scrollLeftRef.current = next;
+            setScrollLeft(next);
+          }}
+          disabled={scrollLeft <= 0}
+          title="Pan Timeline Left (Wheel / Right-Drag)"
+          className="h-full px-1.5 hover:bg-zinc-800 disabled:opacity-30 text-zinc-300 flex items-center"
+        >
+          <ChevronLeft className="w-3.5 h-3.5" />
+        </button>
+
         <input
           type="range"
           min={0}
@@ -1348,8 +1412,24 @@ export function TimelineEditor({
             scrollLeftRef.current = val;
             setScrollLeft(val);
           }}
-          className="flex-1 mx-2 h-1.5 accent-zinc-500 cursor-pointer"
+          className="flex-1 mx-1 h-2 accent-zinc-400 cursor-pointer"
         />
+
+        <button
+          onClick={() => {
+            const next = Math.min(
+              maxScrollLeft,
+              scrollLeftRef.current + Math.max(120, viewportSize.w * 0.35)
+            );
+            scrollLeftRef.current = next;
+            setScrollLeft(next);
+          }}
+          disabled={scrollLeft >= maxScrollLeft}
+          title="Pan Timeline Right (Wheel / Right-Drag)"
+          className="h-full px-1.5 hover:bg-zinc-800 disabled:opacity-30 text-zinc-300 flex items-center"
+        >
+          <ChevronRight className="w-3.5 h-3.5" />
+        </button>
       </div>
     </div>
   );
