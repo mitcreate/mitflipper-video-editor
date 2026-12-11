@@ -185,48 +185,116 @@ pub fn build_encoder_candidate_chain(
 
 pub fn build_video_encoder_args(encoder: &str, quality: &str, fps: u32, w: u32, h: u32) -> Vec<String> {
     let base_kbps = match quality {
-        "high" => 8000,
-        "compact" => 2500,
-        _ => 5000,
+        "high" => 12000,
+        "compact" => 4000,
+        _ => 8000,
     };
     let res_scale = ((w as f64 * h as f64) / (1920.0 * 1080.0)).clamp(0.4, 2.0);
     let fps_scale = if fps >= 50 { 1.35 } else { 1.0 };
-    let target_kbps = ((base_kbps as f64 * res_scale * fps_scale).round() as u32).max(1000);
-    let gop = (fps.max(1) * 2).to_string();
+    let target_kbps = ((base_kbps as f64 * res_scale * fps_scale).round() as u32).max(1500);
+    let gop = fps.max(1).to_string();
 
     let mut args = vec!["-c:v".to_string(), encoder.to_string()];
-    match encoder {
+    let pix_fmt = match encoder {
         "h264_qsv" => {
+            // ICQ avoids QSV VBR macroblock starvation after static UI spans or mid-GOP scene cuts
+            let icq = match quality {
+                "high" => "18",
+                "compact" => "25",
+                _ => "21",
+            };
             args.extend([
                 "-preset".to_string(),
-                "faster".to_string(),
-                "-look_ahead".to_string(),
-                "0".to_string(),
-                "-b:v".to_string(),
-                format!("{target_kbps}k"),
-                "-maxrate".to_string(),
-                format!("{}k", target_kbps * 3 / 2),
+                "medium".to_string(),
+                "-global_quality".to_string(),
+                icq.to_string(),
+                "-forced_idr".to_string(),
+                "1".to_string(),
                 "-g".to_string(),
                 gop,
             ]);
-        }
-        "h264_amf" | "h264_nvenc" => {
-            args.extend([
-                "-b:v".to_string(),
-                format!("{target_kbps}k"),
-                "-maxrate".to_string(),
-                format!("{}k", target_kbps * 3 / 2),
-                "-g".to_string(),
-                gop,
-            ]);
+            "nv12"
         }
         "h264_mf" => {
+            let mf_q = match quality {
+                "high" => "90",
+                "compact" => "70",
+                _ => "80",
+            };
             args.extend([
-                "-b:v".to_string(),
-                format!("{target_kbps}k"),
+                "-rate_control".to_string(),
+                "quality".to_string(),
+                "-quality".to_string(),
+                mf_q.to_string(),
                 "-g".to_string(),
                 gop,
             ]);
+            "nv12"
+        }
+        "h264_nvenc" => {
+            let cq = match quality {
+                "high" => "18",
+                "compact" => "26",
+                _ => "22",
+            };
+            args.extend([
+                "-preset".to_string(),
+                "p4".to_string(),
+                "-rc".to_string(),
+                "vbr".to_string(),
+                "-cq".to_string(),
+                cq.to_string(),
+                "-b:v".to_string(),
+                format!("{target_kbps}k"),
+                "-maxrate".to_string(),
+                format!("{}k", target_kbps * 2),
+                "-bufsize".to_string(),
+                format!("{}k", target_kbps * 2),
+                "-g".to_string(),
+                gop,
+            ]);
+            "yuv420p"
+        }
+        "h264_amf" => {
+            let qvbr = match quality {
+                "high" => "18",
+                "compact" => "26",
+                _ => "22",
+            };
+            args.extend([
+                "-usage".to_string(),
+                "high_quality".to_string(),
+                "-quality".to_string(),
+                "quality".to_string(),
+                "-rc".to_string(),
+                "qvbr".to_string(),
+                "-qvbr_quality_level".to_string(),
+                qvbr.to_string(),
+                "-b:v".to_string(),
+                format!("{target_kbps}k"),
+                "-maxrate".to_string(),
+                format!("{}k", target_kbps * 2),
+                "-g".to_string(),
+                gop,
+            ]);
+            "yuv420p"
+        }
+        "libopenh264" => {
+            args.extend([
+                "-profile".to_string(),
+                "high".to_string(),
+                "-coder".to_string(),
+                "cabac".to_string(),
+                "-rc_mode".to_string(),
+                "bitrate".to_string(),
+                "-b:v".to_string(),
+                format!("{target_kbps}k"),
+                "-maxrate".to_string(),
+                format!("{}k", target_kbps * 2),
+                "-g".to_string(),
+                gop,
+            ]);
+            "yuv420p"
         }
         _ => {
             args.extend([
@@ -235,9 +303,10 @@ pub fn build_video_encoder_args(encoder: &str, quality: &str, fps: u32, w: u32, 
                 "-g".to_string(),
                 gop,
             ]);
+            "yuv420p"
         }
-    }
-    args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
+    };
+    args.extend(["-pix_fmt".to_string(), pix_fmt.to_string()]);
     args
 }
 
@@ -330,6 +399,38 @@ fn build_piecewise_ff_expr(
     }
     let first_t = clip_start + keys[0].time;
     Some(format!("if(lt(t,{first_t:.4}),{:.4},{expr})", keys[0].value * scale_mul))
+}
+
+fn clip_requires_rgba(clip: &Clip, is_text: bool) -> bool {
+    if is_text
+        || clip.transform.rotation.abs() > 0.05
+        || clip.transform.opacity < 0.999
+        || clip.fade_in > 0.005
+        || clip.fade_out > 0.005
+    {
+        return true;
+    }
+    if let Some(tr_in) = clip.transition_in.as_ref() {
+        let t_type = tr_in["type"].as_str().unwrap_or("none");
+        let t_dur = tr_in["duration"].as_f64().unwrap_or(0.0);
+        if t_dur > 0.01 && matches!(t_type, "cross-dissolve" | "zoom-in") {
+            return true;
+        }
+    }
+    if let Some(color) = clip.color.as_ref() {
+        let brightness = color["brightness"].as_f64().unwrap_or(0.0);
+        let contrast = color["contrast"].as_f64().unwrap_or(1.0);
+        let temperature = color["temperature"].as_f64().unwrap_or(0.0);
+        let vignette = color["vignette"].as_f64().unwrap_or(0.0);
+        if brightness.abs() > 0.005
+            || (contrast - 1.0).abs() > 0.005
+            || temperature.abs() > 0.01
+            || vignette > 0.01
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn append_color_filters(chain: &mut Vec<String>, clip: &Clip) {
@@ -580,9 +681,15 @@ pub fn build_export_filter_plan(req: &ExportRequest, temp_dir: &Path) -> Result<
         None
     };
 
+    let use_rgb_canvas = caption_input_idx.is_some()
+        || media_video_refs
+            .iter()
+            .any(|item| clip_requires_rgba(item.clip, item.is_text));
+
     let mut filter_lines: Vec<String> = Vec::new();
     filter_lines.push(format!(
-        "color=c=black:s={w}x{h}:r={fps}:d={total_dur:.6}[v_0]"
+        "color=c=black:s={w}x{h}:r={fps}:d={total_dur:.6},format={}[v_0]",
+        if use_rgb_canvas { "rgba" } else { "yuv420p" }
     ));
     let mut cur_v = "v_0".to_string();
 
@@ -593,6 +700,10 @@ pub fn build_export_filter_plan(req: &ExportRequest, temp_dir: &Path) -> Result<
         let clip_end = clip.start + dur;
         let step_label = format!("v_clip_{k}");
         let next_v = format!("v_{}", k + 1);
+        let is_image = !item.is_text
+            && asset_map
+                .get(clip.asset_id.as_str())
+                .is_some_and(|a| a.asset_type == "image");
 
         let mut chain = Vec::new();
         chain.push("setpts=PTS-STARTPTS".to_string());
@@ -604,9 +715,17 @@ pub fn build_export_filter_plan(req: &ExportRequest, temp_dir: &Path) -> Result<
             chain.push(format!("setpts=PTS/{speed:.6}"));
         }
         chain.push(format!("fps={fps}:round=near"));
+        if !item.is_text && !is_image {
+            // Guard VFR tail gaps so last frame clones cleanly up to clip end instead of flashing black
+            chain.push(format!(
+                "tpad=stop_mode=clone:stop_duration=0.35,trim=start=0:duration={dur:.6},setpts=PTS-STARTPTS"
+            ));
+        }
 
         if item.is_text {
-            chain.push(format!("scale={w}:{h},format=rgba"));
+            chain.push(format!(
+                "scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,format=rgba"
+            ));
         } else if let Some(asset) = asset_map.get(clip.asset_id.as_str()) {
             let tr = &clip.transform;
             let cl = tr.crop_left.clamp(0.0, 0.45);
@@ -638,8 +757,15 @@ pub fn build_export_filter_plan(req: &ExportRequest, temp_dir: &Path) -> Result<
             let sh = ((fit_h as f64 * avg_sy).round() as u32).max(2);
             let even_sw = (sw / 2) * 2;
             let even_sh = (sh / 2) * 2;
-            chain.push(format!("scale={}:{}", even_sw.max(2), even_sh.max(2)));
-            chain.push("format=rgba".to_string());
+            chain.push(format!(
+                "scale={}:{}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1",
+                even_sw.max(2),
+                even_sh.max(2)
+            ));
+            chain.push(format!(
+                "format={}",
+                if use_rgb_canvas { "rgba" } else { "yuv420p" }
+            ));
 
             append_color_filters(&mut chain, clip);
 
@@ -714,23 +840,32 @@ pub fn build_export_filter_plan(req: &ExportRequest, temp_dir: &Path) -> Result<
             )
         };
 
+        let overlay_fmt = if use_rgb_canvas { "rgb" } else { "yuv420" };
         filter_lines.push(format!(
-            "[{cur_v}][{step_label}]overlay=x={ox}:y={oy}:enable='between(t,{:.6},{:.6})':eof_action=pass:format=auto[{next_v}]",
+            "[{cur_v}][{step_label}]overlay=x={ox}:y={oy}:enable='between(t,{:.6},{:.6})':eof_action=pass:format={overlay_fmt}[{next_v}]",
             clip.start, clip_end
         ));
         cur_v = next_v;
     }
 
     if let Some(c_idx) = caption_input_idx {
-        let cap_chain = format!("[{c_idx}:v]scale={w}:{h},fps={fps},format=rgba[v_caps]");
+        let cap_chain = format!(
+            "[{c_idx}:v]scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,fps={fps},format=rgba[v_caps]"
+        );
         filter_lines.push(cap_chain);
         filter_lines.push(format!(
-            "[{cur_v}][v_caps]overlay=0:0:eof_action=pass:format=auto[v_pre_fmt]"
+            "[{cur_v}][v_caps]overlay=0:0:eof_action=pass:format=rgb[v_pre_fmt]"
         ));
         cur_v = "v_pre_fmt".to_string();
     }
 
-    filter_lines.push(format!("[{cur_v}]format=yuv420p[vout]"));
+    if use_rgb_canvas {
+        filter_lines.push(format!(
+            "[{cur_v}]scale=flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p[vout]"
+        ));
+    } else {
+        filter_lines.push(format!("[{cur_v}]format=yuv420p[vout]"));
+    }
 
     // Audio mix graph
     filter_lines.push(format!(
@@ -989,6 +1124,8 @@ pub fn run_export_blocking(
             "48000",
             "-ac",
             "2",
+            "-fps_mode",
+            "cfr",
             "-movflags",
             "+faststart",
             "-t",
@@ -1410,6 +1547,317 @@ mod tests {
         assert_eq!(from_quoted, PathBuf::from(r"D:\Download\clip.mp4"));
 
         assert!(resolve_export_output_path("   ", "Proj").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoder_args_use_icq_quality_and_direct_yuv_pipeline() {
+        let qsv_high = build_video_encoder_args("h264_qsv", "high", 60, 1920, 1080);
+        assert!(qsv_high.windows(2).any(|w| w == ["-preset", "medium"]));
+        assert!(qsv_high.windows(2).any(|w| w == ["-global_quality", "18"]));
+        assert!(qsv_high.windows(2).any(|w| w == ["-forced_idr", "1"]));
+        assert!(qsv_high.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+        assert!(!qsv_high.iter().any(|a| a == "-look_ahead"));
+
+        let mf_std = build_video_encoder_args("h264_mf", "standard", 30, 1920, 1080);
+        assert!(mf_std.windows(2).any(|w| w == ["-rate_control", "quality"]));
+        assert!(mf_std.windows(2).any(|w| w == ["-quality", "80"]));
+        assert!(mf_std.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+
+        let oh_std = build_video_encoder_args("libopenh264", "standard", 30, 1920, 1080);
+        assert!(oh_std.windows(2).any(|w| w == ["-profile", "high"]));
+        assert!(oh_std.windows(2).any(|w| w == ["-coder", "cabac"]));
+        assert!(oh_std.windows(2).any(|w| w == ["-rc_mode", "bitrate"]));
+    }
+
+    #[test]
+    fn opaque_filter_plan_skips_rgba_roundtrip_and_uses_lanczos() {
+        let dir = std::env::temp_dir().join(format!("ve_filter_plan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_src = dir.join("clip.webm");
+        std::fs::write(&fake_src, b"dummy").unwrap();
+
+        let doc = ProjectDocument {
+            version: 2,
+            id: "p_filt".into(),
+            created_at: "2026-12-11T00:00:00Z".into(),
+            updated_at: "2026-12-11T00:00:00Z".into(),
+            settings: ProjectSettings {
+                name: "Filter Check".into(),
+                preset: "16:9".into(),
+                width: 1920,
+                height: 1080,
+                fps: 60,
+            },
+            assets: vec![Asset {
+                id: "a1".into(),
+                name: "clip.webm".into(),
+                path: fake_src.to_string_lossy().to_string(),
+                asset_type: "video".into(),
+                duration: 6.0,
+                width: 1920,
+                height: 1080,
+                fps: 15.47,
+                is_vfr: true,
+                has_audio: true,
+                proxy_path: None,
+                proxy_status: "ready".into(),
+                hash: "h1".into(),
+            }],
+            tracks: vec![Track {
+                id: "v1".into(),
+                name: "Video 1".into(),
+                kind: "video".into(),
+                muted: false,
+                locked: false,
+                volume: 1.0,
+                clips: vec![Clip {
+                    id: "c1".into(),
+                    asset_id: "a1".into(),
+                    clip_type: "media".into(),
+                    text_data: None,
+                    fade_in: 0.0,
+                    fade_out: 0.0,
+                    in_point: 1.35,
+                    out: 4.5,
+                    start: 0.0,
+                    speed: 1.0,
+                    volume: 1.0,
+                    transform: ClipTransform {
+                        x: 0.0,
+                        y: 0.0,
+                        scale_x: 1.0,
+                        scale_y: 1.0,
+                        rotation: 0.0,
+                        opacity: 1.0,
+                        crop_top: 0.0,
+                        crop_right: 0.0,
+                        crop_bottom: 0.0,
+                        crop_left: 0.0,
+                        flip_h: false,
+                        flip_v: false,
+                    },
+                    transition_in: None,
+                    color: None,
+                    reversed: false,
+                    audio_pitch_mode: None,
+                    denoise: false,
+                    keyframes: vec![],
+                    effects: vec![],
+                }],
+            }],
+            markers: vec![],
+            captions: vec![],
+            caption_style: None,
+            audio_mix: None,
+        };
+
+        let req = ExportRequest {
+            project: doc,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            quality: "high".into(),
+            output_path: dir.join("out.mp4").to_string_lossy().to_string(),
+            preferred_encoder: None,
+            temp_dir: dir.join("tmp").to_string_lossy().to_string(),
+            text_overlays: vec![],
+            caption_segments: vec![],
+            blank_png_path: None,
+            rnnoise_model_path: None,
+        };
+
+        let plan = build_export_filter_plan(&req, &dir).unwrap();
+        assert!(!plan.filter_script.contains("format=rgba"));
+        assert!(plan.filter_script.contains("flags=lanczos+accurate_rnd+full_chroma_int"));
+        assert!(plan.filter_script.contains("tpad=stop_mode=clone"));
+        assert!(plan.filter_script.contains("format=yuv420"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exports_vfr_midgop_cuts_with_high_ssim_fidelity() {
+        let bin_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
+        let ffmpeg = bin_dir.join("ffmpeg-x86_64-pc-windows-msvc.exe");
+        if !ffmpeg.exists() {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("ve_ssim_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src_webm = dir.join("vfr_ui_cut.webm");
+        let gen = new_cmd(&ffmpeg)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-filter_complex",
+                "color=c=#0f172a:s=1280x720:r=15:d=2.0[a];testsrc2=s=1280x720:r=30:d=2.5[b];[a][b]concat=n=2:v=1:a=0[v]",
+                "-map", "[v]",
+                "-c:v", "libvpx-vp9", "-g", "120", "-crf", "22", "-b:v", "0", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&src_webm)
+            .output()
+            .unwrap();
+        assert!(gen.status.success());
+
+        let truth_mkv = dir.join("truth.mkv");
+        let out_mp4 = dir.join("exported.mp4");
+        let doc = ProjectDocument {
+            version: 2,
+            id: "p_ssim".into(),
+            created_at: "2026-12-11T00:00:00Z".into(),
+            updated_at: "2026-12-11T00:00:00Z".into(),
+            settings: ProjectSettings {
+                name: "SSIM Reg".into(),
+                preset: "16:9".into(),
+                width: 1280,
+                height: 720,
+                fps: 60,
+            },
+            assets: vec![Asset {
+                id: "a1".into(),
+                name: "vfr_ui_cut.webm".into(),
+                path: src_webm.to_string_lossy().to_string(),
+                asset_type: "video".into(),
+                duration: 4.5,
+                width: 1280,
+                height: 720,
+                fps: 22.0,
+                is_vfr: true,
+                has_audio: false,
+                proxy_path: None,
+                proxy_status: "ready".into(),
+                hash: "h_ssim".into(),
+            }],
+            tracks: vec![Track {
+                id: "v1".into(),
+                name: "Video 1".into(),
+                kind: "video".into(),
+                muted: false,
+                locked: false,
+                volume: 1.0,
+                clips: vec![
+                    Clip {
+                        id: "c1".into(),
+                        asset_id: "a1".into(),
+                        clip_type: "media".into(),
+                        text_data: None,
+                        fade_in: 0.0,
+                        fade_out: 0.0,
+                        in_point: 0.5,
+                        out: 1.85,
+                        start: 0.0,
+                        speed: 1.0,
+                        volume: 1.0,
+                        transform: ClipTransform { x: 0.0, y: 0.0, scale_x: 1.0, scale_y: 1.0, rotation: 0.0, opacity: 1.0, crop_top: 0.0, crop_right: 0.0, crop_bottom: 0.0, crop_left: 0.0, flip_h: false, flip_v: false },
+                        transition_in: None,
+                        color: None,
+                        reversed: false,
+                        audio_pitch_mode: None,
+                        denoise: false,
+                        keyframes: vec![],
+                        effects: vec![],
+                    },
+                    Clip {
+                        id: "c2".into(),
+                        asset_id: "a1".into(),
+                        clip_type: "media".into(),
+                        text_data: None,
+                        fade_in: 0.0,
+                        fade_out: 0.0,
+                        in_point: 2.1,
+                        out: 3.6,
+                        start: 1.35,
+                        speed: 1.0,
+                        volume: 1.0,
+                        transform: ClipTransform { x: 0.0, y: 0.0, scale_x: 1.0, scale_y: 1.0, rotation: 0.0, opacity: 1.0, crop_top: 0.0, crop_right: 0.0, crop_bottom: 0.0, crop_left: 0.0, flip_h: false, flip_v: false },
+                        transition_in: None,
+                        color: None,
+                        reversed: false,
+                        audio_pitch_mode: None,
+                        denoise: false,
+                        keyframes: vec![],
+                        effects: vec![],
+                    },
+                ],
+            }],
+            markers: vec![],
+            captions: vec![],
+            caption_style: None,
+            audio_mix: None,
+        };
+
+        let req = ExportRequest {
+            project: doc,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            quality: "high".into(),
+            output_path: out_mp4.to_string_lossy().to_string(),
+            preferred_encoder: None,
+            temp_dir: dir.join("work").to_string_lossy().to_string(),
+            text_overlays: vec![],
+            caption_segments: vec![],
+            blank_png_path: None,
+            rnnoise_model_path: None,
+        };
+
+        let plan = build_export_filter_plan(&req, &dir).unwrap();
+        let truth_cmd = new_cmd(&ffmpeg)
+            .args(["-y", "-hide_banner", "-loglevel", "error"])
+            .args(&plan.input_args)
+            .args([
+                "-filter_complex", &plan.filter_script,
+                "-map", "[vout]",
+                "-map", "[aout]",
+                "-c:v", "ffv1",
+                "-c:a", "aac",
+                "-fps_mode", "cfr",
+                "-t", &format!("{:.6}", plan.total_duration),
+            ])
+            .arg(&truth_mkv)
+            .output()
+            .unwrap();
+        assert!(truth_cmd.status.success(), "truth build failed: {}", String::from_utf8_lossy(&truth_cmd.stderr));
+
+        let ctrl = ExportControl::default();
+        let outcome = run_export_blocking(
+            None,
+            &ffmpeg,
+            &["h264_qsv".into(), "h264_mf".into(), "libopenh264".into()],
+            &ctrl,
+            &req,
+        )
+        .unwrap();
+        assert!(out_mp4.exists());
+
+        let ssim_out = new_cmd(&ffmpeg)
+            .args(["-hide_banner", "-i"])
+            .arg(&out_mp4)
+            .arg("-i")
+            .arg(&truth_mkv)
+            .args(["-lavfi", "[0:v]settb=1/60,fps=60[a];[1:v]settb=1/60,fps=60[b];[a][b]ssim", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        let ssim_txt = format!(
+            "{}{}",
+            String::from_utf8_lossy(&ssim_out.stdout),
+            String::from_utf8_lossy(&ssim_out.stderr)
+        );
+        let all_val = ssim_txt
+            .split("All:")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|n| n.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        assert!(
+            all_val >= 0.965,
+            "Expected SSIM All >= 0.965 using {}, got {all_val} (log: {ssim_txt})",
+            outcome.encoder_used
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
