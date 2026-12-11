@@ -1,5 +1,5 @@
 use crate::media::new_cmd;
-use crate::path_utils::{to_ffmpeg_arg, to_fs_path};
+use crate::path_utils::{safe_filename, to_ffmpeg_arg, to_fs_path};
 use crate::project::{Clip, ProjectDocument, Track};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -845,6 +845,59 @@ pub fn build_export_filter_plan(req: &ExportRequest, temp_dir: &Path) -> Result<
     })
 }
 
+/// Normalizes user-provided output paths:
+/// - Strips whitespace and surrounding quotes.
+/// - If pointing to an existing directory (e.g. `D:\Download`) or ending with a separator,
+///   appends `<safe project name>.mp4` inside that directory.
+/// - Ensures a `.mp4` file extension is present.
+pub fn resolve_export_output_path(
+    raw_output_path: &str,
+    project_name: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_output_path.trim();
+    let cleaned = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    };
+
+    if cleaned.is_empty() {
+        return Err("Output file path is empty. Choose a destination .mp4 path or folder.".into());
+    }
+
+    let ends_with_sep = cleaned.ends_with('\\') || cleaned.ends_with('/');
+    let stem = safe_filename(if project_name.trim().is_empty() {
+        "export"
+    } else {
+        project_name
+    });
+    let fs_initial = to_fs_path(cleaned);
+
+    let final_raw = if ends_with_sep || fs_initial.is_dir() {
+        let sep_trimmed = cleaned.trim_end_matches(['\\', '/']);
+        if sep_trimmed.is_empty() {
+            format!("/{stem}.mp4")
+        } else if sep_trimmed.ends_with(':') {
+            format!("{sep_trimmed}\\{stem}.mp4")
+        } else {
+            to_ffmpeg_arg(&fs_initial.join(format!("{stem}.mp4")))
+        }
+    } else if !cleaned.to_ascii_lowercase().ends_with(".mp4") {
+        let base = cleaned.trim_end_matches('.');
+        if base.is_empty() {
+            format!("{stem}.mp4")
+        } else {
+            format!("{base}.mp4")
+        }
+    } else {
+        to_ffmpeg_arg(&fs_initial)
+    };
+
+    Ok(to_fs_path(&final_raw))
+}
+
 pub fn run_export_blocking(
     app: Option<&AppHandle>,
     ffmpeg_path: &Path,
@@ -856,9 +909,17 @@ pub fn run_export_blocking(
     let temp_dir = to_fs_path(&req.temp_dir);
     std::fs::create_dir_all(&temp_dir).map_err(|e| format!("Export temp dir error: {e}"))?;
 
-    let out_fs = to_fs_path(&req.output_path);
+    let out_fs = resolve_export_output_path(&req.output_path, &req.project.settings.name)?;
+    let resolved_output_str = to_ffmpeg_arg(&out_fs);
     if let Some(parent) = out_fs.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Output folder error: {e}"))?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Output folder error: {e}"))?;
+        }
+    }
+    if out_fs.is_dir() {
+        return Err(format!(
+            "Output path '{resolved_output_str}' is a directory, not an MP4 file."
+        ));
     }
 
     let plan = build_export_filter_plan(req, &temp_dir)?;
@@ -935,8 +996,10 @@ pub fn run_export_blocking(
             "-progress",
             "pipe:1",
             "-nostats",
+            "-f",
+            "mp4",
         ])
-        .arg(&out_fs)
+        .arg(&resolved_output_str)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -1039,14 +1102,26 @@ pub fn run_export_blocking(
                 );
             }
             return Ok(ExportOutcome {
-                output_path: req.output_path.clone(),
+                output_path: resolved_output_str.clone(),
                 encoder_used: enc.clone(),
                 fallback_notes,
                 elapsed_sec: overall_start.elapsed().as_secs_f64(),
             });
         }
 
-        let err_snip = stderr_txt.lines().last().unwrap_or("Unknown error").to_string();
+        let mut tail: Vec<&str> = stderr_txt
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .rev()
+            .take(3)
+            .collect();
+        tail.reverse();
+        let err_snip = if tail.is_empty() {
+            "Unknown error".to_string()
+        } else {
+            tail.join(" | ")
+        };
         fallback_notes.push(format!("Encoder {enc} failed ({err_snip}); trying next encoder."));
     }
 
@@ -1289,6 +1364,52 @@ mod tests {
         let p2_res = run_export_blocking(None, &ffmpeg, &["libopenh264".into()], &ctrl, &req_p2).unwrap();
         assert_eq!(p2_res.encoder_used, "libopenh264");
         assert!(out_p2.exists());
+
+        // Verify folder-only destination (e.g. user entering "D:\Download") auto-resolves to <project>.mp4 cleanly
+        let folder_dest = dir.join("DownloadFolder");
+        std::fs::create_dir_all(&folder_dest).unwrap();
+        let req_folder = ExportRequest {
+            project: doc.clone(),
+            width: 540,
+            height: 960,
+            fps: 30,
+            quality: "compact".into(),
+            output_path: folder_dest.to_string_lossy().to_string(),
+            preferred_encoder: Some("libopenh264".into()),
+            temp_dir: dir.join("work_folder").to_string_lossy().to_string(),
+            text_overlays: vec![],
+            caption_segments: vec![],
+            blank_png_path: None,
+            rnnoise_model_path: None,
+        };
+        let folder_res =
+            run_export_blocking(None, &ffmpeg, &["libopenh264".into()], &ctrl, &req_folder).unwrap();
+        let expected_file = folder_dest.join("Test Export.mp4");
+        assert!(expected_file.exists(), "expected folder export at {:?}", expected_file);
+        assert!(folder_res.output_path.ends_with("Test Export.mp4"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_folder_and_extensionless_export_paths() {
+        let dir = std::env::temp_dir().join(format!("ve_path_resolve_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let from_dir = resolve_export_output_path(&dir.to_string_lossy(), "My Reel").unwrap();
+        assert_eq!(from_dir, dir.join("My Reel.mp4"));
+
+        let from_slash = resolve_export_output_path(r"D:\Download\", "Untitled Project").unwrap();
+        assert_eq!(from_slash, PathBuf::from(r"D:\Download\Untitled Project.mp4"));
+
+        let from_no_ext = resolve_export_output_path(r"D:\Download\my_cut", "Ignored").unwrap();
+        assert_eq!(from_no_ext, PathBuf::from(r"D:\Download\my_cut.mp4"));
+
+        let from_quoted = resolve_export_output_path(r#""D:\Download\clip.mp4""#, "Ignored").unwrap();
+        assert_eq!(from_quoted, PathBuf::from(r"D:\Download\clip.mp4"));
+
+        assert!(resolve_export_output_path("   ", "Proj").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

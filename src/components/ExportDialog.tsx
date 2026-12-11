@@ -73,9 +73,17 @@ export function ExportDialog({
 
   const dims = CANVAS_PRESETS[preset];
   const timelineDur = getProjectDuration(project);
+  const safeStem =
+    (project.settings.name || "export")
+      .trim()
+      .replace(/[<>:"/\\|?*]/g, "_")
+      .replace(/\.+$/, "") || "export";
+
+  const trimmedOutput = outputPath.trim().replace(/^["']|["']$/g, "");
+  const needsAutoFilename =
+    trimmedOutput.length > 0 && !/\.mp4$/i.test(trimmedOutput);
 
   const handleBrowse = async () => {
-    const safeStem = (project.settings.name || "export").replace(/[<>:"/\\|?*]/g, "_");
     const chosen = await pickExportOutputPath(safeStem);
     if (chosen) {
       setOutputPath(chosen);
@@ -89,9 +97,8 @@ export function ExportDialog({
       return;
     }
 
-    let dest = outputPath.trim();
+    let dest = outputPath.trim().replace(/^["']|["']$/g, "");
     if (!dest) {
-      const safeStem = (project.settings.name || "export").replace(/[<>:"/\\|?*]/g, "_");
       const chosen = await pickExportOutputPath(safeStem);
       if (!chosen) return;
       dest = chosen;
@@ -137,6 +144,9 @@ export function ExportDialog({
       });
 
       setOutcome(res);
+      if (res.outputPath) {
+        setOutputPath(res.outputPath);
+      }
     } catch (e) {
       setExportError(String(e));
     } finally {
@@ -289,6 +299,11 @@ export function ExportDialog({
                 Browse
               </button>
             </div>
+            {needsAutoFilename && (
+              <div className="text-[10px] text-amber-300/90 font-mono">
+                Folder / missing .mp4 detected — will auto-save as an .mp4 file ({safeStem}.mp4 inside folder if directory).
+              </div>
+            )}
           </div>
 
           {progress && (
