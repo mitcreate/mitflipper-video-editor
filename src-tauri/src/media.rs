@@ -77,6 +77,7 @@ pub struct ProxyQueue {
     thumb_sem: Arc<Semaphore>,
     preview_sem: Arc<Semaphore>,
     waveform_sem: Arc<Semaphore>,
+    audio_cache_sem: Arc<Semaphore>,
 }
 
 struct QueueInner {
@@ -116,6 +117,7 @@ impl ProxyQueue {
             thumb_sem: Arc::new(Semaphore::new(4)),
             preview_sem: Arc::new(Semaphore::new(2)),
             waveform_sem: Arc::new(Semaphore::new(1)),
+            audio_cache_sem: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -170,6 +172,10 @@ impl ProxyQueue {
 
     pub fn waveform_semaphore(&self) -> Arc<Semaphore> {
         Arc::clone(&self.waveform_sem)
+    }
+
+    pub fn audio_cache_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.audio_cache_sem)
     }
 }
 
@@ -1332,6 +1338,86 @@ pub async fn prepare_transformed_audio_wav(
     Ok(out_path.to_string_lossy().to_string())
 }
 
+/// Extracts a fast, seek-indexed constant-rate 48kHz stereo AAC `.m4a` cache file (`+faststart`)
+/// for non-MP4 / VFR video files (such as MediaRecorder `.webm`, `.mkv`, `.avi`) or fallback MP4s
+/// so preview audio never drops out or stalls mid-clip when seeking across clusters.
+pub async fn prepare_audio_stream_m4a(
+    ffmpeg: &Path,
+    cache_dir: &Path,
+    sem: &Semaphore,
+    raw_path: &str,
+    hash: &str,
+) -> Result<String, String> {
+    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    let safe_hash = crate::path_utils::safe_filename(hash);
+    let out_path = cache_dir.join(format!("{safe_hash}_audio.m4a"));
+    if out_path.exists() && std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0) > 256 {
+        return Ok(out_path.to_string_lossy().to_string());
+    }
+
+    let _permit = sem.acquire().await.map_err(|e| e.to_string())?;
+    if out_path.exists() && std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0) > 256 {
+        return Ok(out_path.to_string_lossy().to_string());
+    }
+
+    let src_fs = to_fs_path(raw_path);
+    if !src_fs.exists() {
+        return Err(format!("Source file missing: {raw_path}"));
+    }
+
+    let ffmpeg_c = ffmpeg.to_path_buf();
+    let src_arg = to_ffmpeg_arg(&src_fs);
+    let tmp_path = cache_dir.join(format!("{safe_hash}_audio.{}.tmp.m4a", Uuid::new_v4()));
+    let tmp_c = tmp_path.clone();
+    let out_c = out_path.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        new_bg_cmd(&ffmpeg_c)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                &src_arg,
+                "-vn",
+                "-sn",
+                "-dn",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ])
+            .arg(&tmp_c)
+            .output()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("ffmpeg audio stream cache launch failed: {e}"))?;
+
+    if !res.status.success() || !tmp_path.exists() || std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0) < 256 {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(String::from_utf8_lossy(&res.stderr).trim().to_string());
+    }
+
+    if out_c.exists() {
+        let _ = std::fs::remove_file(&out_c);
+    }
+    if std::fs::rename(&tmp_path, &out_c).is_err() {
+        let _ = std::fs::copy(&tmp_path, &out_c);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    Ok(out_c.to_string_lossy().to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WaveformData {
@@ -1601,6 +1687,20 @@ mod tests {
         assert_eq!(&wav_bytes[0..4], b"RIFF");
         assert_eq!(&wav_bytes[8..12], b"WAVE");
         assert_eq!(wav_bytes.len(), 44 + 4800 * 2);
+
+        // Verify seekable faststart .m4a audio cache generation on VFR Hindi clip
+        let m4a_cache = rt
+            .block_on(prepare_audio_stream_m4a(
+                &ffmpeg,
+                &dir.join("audio_cache"),
+                &sem,
+                &asset.path,
+                &asset.hash,
+            ))
+            .unwrap();
+        let m4a_path = PathBuf::from(&m4a_cache);
+        assert!(m4a_path.exists());
+        assert!(std::fs::metadata(&m4a_path).unwrap().len() > 1000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

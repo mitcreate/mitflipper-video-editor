@@ -16,8 +16,8 @@ use export::{run_export_blocking, ExportControl, ExportOutcome, ExportRequest};
 
 use media::{
     detect_encoders, extract_preview_frame_jpeg, generate_thumbnail_file, generate_waveform_peaks,
-    prepare_transformed_audio_wav, probe_media_file, write_voiceover_wav, EncoderProbeInfo,
-    ProxyJob, ProxyQueue, ProxyRuntimeConfig, WaveformData,
+    prepare_audio_stream_m4a, prepare_transformed_audio_wav, probe_media_file, write_voiceover_wav,
+    EncoderProbeInfo, ProxyJob, ProxyQueue, ProxyRuntimeConfig, WaveformData,
 };
 use settings::{
     append_opt_in_crash_log, build_diagnostics_text, clear_cache_directories,
@@ -186,6 +186,7 @@ async fn start_asset_server(
                                         "mov" => "video/quicktime",
                                         "mkv" => "video/x-matroska",
                                         "mp3" => "audio/mpeg",
+                                        "m4a" | "aac" => "audio/mp4",
                                         "wav" => "audio/wav",
                                         "png" => "image/png",
                                         "jpg" | "jpeg" => "image/jpeg",
@@ -218,7 +219,7 @@ async fn start_asset_server(
                                     };
                                     let len = end - start + 1;
                                     let mut hdr = format!(
-                                        "{status}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nAccept-Ranges: bytes\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nConnection: close\r\n"
+                                        "{status}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nConnection: close\r\n"
                                     );
                                     if status.contains("206") {
                                         hdr.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
@@ -625,6 +626,17 @@ async fn prepare_speed_reverse_audio(
         rnnoise_model,
     )
     .await
+}
+
+#[tauri::command]
+async fn prepare_playable_audio_m4a(
+    state: State<'_, AppState>,
+    path: String,
+    hash: String,
+) -> Result<String, String> {
+    let sem = state.proxy_queue.audio_cache_semaphore();
+    let cache_dir = state.cache_root.lock().unwrap().join("proxies").join("audio_cache");
+    prepare_audio_stream_m4a(&state.ffmpeg_path, &cache_dir, &sem, &path, &hash).await
 }
 
 #[tauri::command]
@@ -1040,6 +1052,7 @@ pub fn run() {
             start_export,
             cancel_export,
             prepare_speed_reverse_audio,
+            prepare_playable_audio_m4a,
             list_ai_models_cmd,
             download_ai_model_cmd,
             cancel_ai_download_cmd,

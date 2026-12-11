@@ -9,14 +9,17 @@ import {
   resolveActiveVideoLayers,
 } from "../timelinePlayback";
 import {
+  computeMp4SliceBounds,
   computeStreamSyncPlan,
   shouldActivateStreamingClip,
   shouldSeekStreamElement,
+  withAudioRoleParam,
 } from "../audioEngine";
 import { computeClipFadeFactor } from "../textRenderer";
 import {
   BoundedRangeSliceCache,
   CompactTrackIndex,
+  fetchTrackSamplesRange,
   findNextSyncIndex,
   findPrecedingSyncIndex,
   findSampleIndexByTime,
@@ -258,5 +261,55 @@ describe("Phase 1c WebCodecs playback helpers", () => {
         seekCooldownUntilMs: 2000,
       })
     ).toEqual({ shouldSeek: true, playbackRate: 1 });
+  });
+
+  it("avoids 60ms WebCodecs micro-slice churn and isolates audio stream cache keys", async () => {
+    expect(withAudioRoleParam("http://127.0.0.1:9999/media/orig_1")).toBe(
+      "http://127.0.0.1:9999/media/orig_1?role=audio"
+    );
+    expect(withAudioRoleParam("http://127.0.0.1:9999/media/orig_1?v=2")).toBe(
+      "http://127.0.0.1:9999/media/orig_1?v=2&role=audio"
+    );
+
+    // Must schedule 0.9s chunks when lead < 0.95s, and wait cleanly when lead >= 0.95s
+    expect(computeMp4SliceBounds(10.0, 25.0, 9.5, 1)).toEqual({
+      shouldDecode: true,
+      sliceEndT: 10.9,
+    });
+    expect(computeMp4SliceBounds(11.1, 25.0, 10.0, 1)).toEqual({
+      shouldDecode: false,
+      sliceEndT: 11.1,
+    });
+
+    // Coalesced range fetch batches >2MB interleaved runs instead of issuing dozens of 1-sample fetches
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const range = String((init?.headers as Record<string, string>)?.Range ?? "bytes=0-0");
+      const m = range.match(/bytes=(\d+)-(\d+)/);
+      const len = m ? Number(m[2]) - Number(m[1]) + 1 : 1;
+      return new Response(new Uint8Array(len).fill(9), {
+        status: 206,
+        headers: { "Content-Range": `bytes 0-${len - 1}/10000000` },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const track: CompactTrackIndex = {
+        trackId: 2,
+        codec: "mp4a.40.2",
+        count: 6,
+        offsets: new Float64Array([100, 2000, 4000, 3_000_000, 3_002_000, 3_004_000]),
+        sizes: new Uint32Array(6).fill(200),
+        ctsUs: Float64Array.from({ length: 6 }, (_, i) => i * 21333),
+        durationsUs: new Uint32Array(6).fill(21333),
+        isSync: new Uint8Array(6).fill(1),
+      };
+      const cache = new BoundedRangeSliceCache(8 * 1024 * 1024);
+      const samples = await fetchTrackSamplesRange("http://127.0.0.1/media/x", track, 0, 5, cache);
+      expect(samples).toHaveLength(6);
+      // Two coalesced cluster batches (around byte 100..4199 and 3000000..3004199), NOT 6 individual fetches
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

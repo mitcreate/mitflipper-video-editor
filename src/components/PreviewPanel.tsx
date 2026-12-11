@@ -184,14 +184,14 @@ export function PreviewPanel({
   // Keep latest render context refs for direct master-clock rAF playback loop
   const renderCtxRef = useRef({
     effectiveDoc,
-    hasTimelineClips,
+    canScrubPreview: hasTimelineClips || Boolean(selectedAsset && selectedAsset.type !== "audio"),
     missingAssetIds,
     safeAreaOn,
     shuttleRate,
   });
   renderCtxRef.current = {
     effectiveDoc,
-    hasTimelineClips,
+    canScrubPreview: hasTimelineClips || Boolean(selectedAsset && selectedAsset.type !== "audio"),
     missingAssetIds,
     safeAreaOn,
     shuttleRate,
@@ -217,12 +217,12 @@ export function PreviewPanel({
       if (stopped) return;
       const {
         effectiveDoc: doc,
-        hasTimelineClips: hasClips,
+        canScrubPreview,
         missingAssetIds: missing,
         safeAreaOn: safe,
         shuttleRate: rate,
       } = renderCtxRef.current;
-      const t = hasClips ? audioEngine.getMasterTimelineTime() : 0;
+      const t = canScrubPreview ? audioEngine.getMasterTimelineTime() : 0;
       const fps = Math.max(1, doc.settings.fps);
       const bucket = Math.floor(t * fps);
 
@@ -256,7 +256,10 @@ export function PreviewPanel({
     if (!canvas || !comp) return;
 
     let cancelled = false;
-    const renderTime = hasTimelineClips ? playheadSec : 0;
+    const renderTime =
+      hasTimelineClips || (selectedAsset && selectedAsset.type !== "audio")
+        ? playheadSec
+        : 0;
 
     void comp
       .renderFrame(
@@ -279,6 +282,7 @@ export function PreviewPanel({
   }, [
     effectiveDoc,
     hasTimelineClips,
+    selectedAsset,
     playheadSec,
     isPlaying,
     missingAssetIds,

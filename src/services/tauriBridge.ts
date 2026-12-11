@@ -391,6 +391,13 @@ export async function prepareSpeedReverseAudio(
   });
 }
 
+export async function preparePlayableAudioM4a(
+  path: string,
+  hash: string
+): Promise<string> {
+  return invoke<string>("prepare_playable_audio_m4a", { path, hash });
+}
+
 export interface AiModelSpec {
   id: string;
   name: string;

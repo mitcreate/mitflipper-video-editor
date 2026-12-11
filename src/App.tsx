@@ -47,6 +47,7 @@ import {
   CanvasPresetId,
   Clip,
   createNewProject,
+  defaultClipTransform,
   FrameRate,
   getProjectDuration,
   ProjectDocument,
@@ -206,11 +207,6 @@ export default function App() {
     };
   }, []);
 
-  // Keep live audio mix synchronized when volume, track mute, clips, or quality change
-  useEffect(() => {
-    audioEngineRef.current?.updateMix(project, masterVolume, previewQuality);
-  }, [project, masterVolume, previewQuality]);
-
   // Playback / shuttle loop driven by AudioContext master clock
   useEffect(() => {
     const engine = audioEngineRef.current;
@@ -221,7 +217,7 @@ export default function App() {
     }
 
     engine.start(
-      projectRef.current,
+      previewDocRef.current,
       playheadRef.current,
       shuttleRate,
       qualityRef.current,
@@ -233,7 +229,7 @@ export default function App() {
     const step = () => {
       const next = Math.max(0, engine.getMasterTimelineTime());
       playheadRef.current = next;
-      const total = getProjectDuration(projectRef.current);
+      const total = getProjectDuration(previewDocRef.current);
       if (shuttleRate > 0 && total > 0 && next >= total) {
         engine.pause();
         setPlayheadSec(total);
@@ -296,6 +292,7 @@ export default function App() {
         const targetFps = projectRef.current.settings.fps;
         const autoMode = appSettingsRef.current?.autoProxyMode ?? "smart";
         for (const asset of probed) {
+          audioEngineRef.current?.ensureAudioCacheForAsset(asset);
           if (shouldAutoGenerateProxy(asset, autoMode)) {
             setProxyProgress((prev) => ({
               ...prev,
@@ -341,6 +338,11 @@ export default function App() {
 
       const missingSet = new Set(opened.missingAssetIds);
       setMissingAssetIds(missingSet);
+      for (const asset of migrated.assets) {
+        if (!missingSet.has(asset.id)) {
+          audioEngineRef.current?.ensureAudioCacheForAsset(asset);
+        }
+      }
       if (missingSet.size > 0) {
         setShowRelinkDialog(true);
       }
@@ -556,8 +558,9 @@ export default function App() {
   const handleTogglePlay = useCallback(() => {
     setIsPlaying((prev) => {
       if (!prev) {
-        const total = getProjectDuration(projectRef.current);
+        const total = getProjectDuration(previewDocRef.current);
         if (total > 0 && playheadRef.current >= total) {
+          playheadRef.current = 0;
           setPlayheadSec(0);
         }
         setShuttleRate(1);
@@ -825,6 +828,53 @@ export default function App() {
     () => project.tracks.some((t) => t.clips.length > 0),
     [project.tracks]
   );
+
+  // Allow playing & scrubbing a selected Media Bin video/audio clip with full sound even
+  // before dragging it onto a timeline track.
+  const previewDoc = useMemo(() => {
+    if (hasTimelineClips || !selectedAsset || selectedAsset.type === "image") {
+      return project;
+    }
+    const temp = createNewProject(
+      project.settings.name,
+      project.settings.preset,
+      project.settings.fps
+    );
+    temp.assets = [selectedAsset];
+    const trackId = selectedAsset.type === "audio" ? "a1" : "v1";
+    const tr = temp.tracks.find((t) => t.id === trackId)!;
+    tr.clips = [
+      {
+        id: `__bin_preview_${selectedAsset.id}`,
+        assetId: selectedAsset.id,
+        in: 0,
+        out: Math.max(0.5, selectedAsset.duration || 5),
+        start: 0,
+        speed: 1,
+        volume: 1,
+        transform: defaultClipTransform(),
+        effects: [],
+      },
+    ];
+    return temp;
+  }, [project, hasTimelineClips, selectedAsset]);
+
+  const previewDocRef = useRef(previewDoc);
+  previewDocRef.current = previewDoc;
+
+  // Keep live audio mix synchronized when volume, track mute, clips, or quality change
+  useEffect(() => {
+    audioEngineRef.current?.updateMix(previewDoc, masterVolume, previewQuality);
+  }, [previewDoc, masterVolume, previewQuality]);
+
+  useEffect(() => {
+    if (!hasTimelineClips) {
+      setIsPlaying(false);
+      setShuttleRate(1);
+      setPlayheadSec(0);
+      audioEngineRef.current?.seek(0);
+    }
+  }, [selectedAssetId, hasTimelineClips]);
 
   const handleAddTextClip = useCallback(() => {
     const cmd = new AddTextClipCommand("v2", playheadRef.current);

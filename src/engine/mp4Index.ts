@@ -327,27 +327,39 @@ export async function fetchTrackSamplesRange(
   }
   if (!Number.isFinite(minByte) || maxByte < minByte) return [];
 
-  // If interleaved audio+video span is reasonably compact (< 2 MB), fetch as 1 contiguous range
-  if (maxByte - minByte <= 2 * 1024 * 1024) {
-    const block = await cache.readRange(url, minByte, maxByte);
-    const out: Array<{ idx: number; data: Uint8Array }> = [];
-    for (let i = s; i <= e; i++) {
-      const rel = track.offsets[i] - minByte;
+  // Coalesce closely packed samples (<= 1.5 MB span, <= 256 KB gap) to avoid dozens
+  // of slow sequential HTTP range fetches on high-bitrate video segments.
+  const out: Array<{ idx: number; data: Uint8Array }> = [];
+  let batchStart = s;
+  while (batchStart <= e) {
+    let batchMin = track.offsets[batchStart];
+    let batchMax = batchMin + track.sizes[batchStart] - 1;
+    let batchEnd = batchStart;
+
+    while (batchEnd + 1 <= e) {
+      const nextOff = track.offsets[batchEnd + 1];
+      const nextEnd = nextOff + track.sizes[batchEnd + 1] - 1;
+      const candMin = Math.min(batchMin, nextOff);
+      const candMax = Math.max(batchMax, nextEnd);
+      const gap = nextOff > batchMax ? nextOff - batchMax : 0;
+      if (candMax - candMin <= 1536 * 1024 && gap <= 256 * 1024) {
+        batchMin = candMin;
+        batchMax = candMax;
+        batchEnd++;
+      } else {
+        break;
+      }
+    }
+
+    const block = await cache.readRange(url, batchMin, batchMax);
+    for (let i = batchStart; i <= batchEnd; i++) {
+      const rel = track.offsets[i] - batchMin;
       out.push({
         idx: i,
         data: block.subarray(rel, rel + track.sizes[i]),
       });
     }
-    return out;
-  }
-
-  // Otherwise fetch individual sample ranges cleanly
-  const out: Array<{ idx: number; data: Uint8Array }> = [];
-  for (let i = s; i <= e; i++) {
-    const off = track.offsets[i];
-    const sz = track.sizes[i];
-    const bytes = await cache.readRange(url, off, off + sz - 1);
-    out.push({ idx: i, data: bytes });
+    batchStart = batchEnd + 1;
   }
   return out;
 }

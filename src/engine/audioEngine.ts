@@ -8,6 +8,7 @@ import {
 } from "../model/project";
 import {
   getMediaPreviewUrl,
+  preparePlayableAudioM4a,
   prepareSpeedReverseAudio,
 } from "../services/tauriBridge";
 import {
@@ -46,6 +47,9 @@ interface StreamAudioEntry {
   pendingSeekSrc: number | null;
   seekInFlight: boolean;
   seekCooldownUntilMs: number;
+  lastObservedSrcSec: number;
+  lastProgressWallMs: number;
+  hasError: boolean;
 }
 
 interface DesiredStreamTarget {
@@ -109,12 +113,45 @@ export function computeStreamSyncPlan(params: {
   return { shouldSeek: false, playbackRate: adjusted };
 }
 
-function getPlayableUrlKey(asset: Asset, quality: PreviewQualityMode): {
+export function withAudioRoleParam(url: string): string {
+  if (!url) return url;
+  return url.includes("?") ? `${url}&role=audio` : `${url}?role=audio`;
+}
+
+/**
+ * Prevents tiny 60ms WebCodecs micro-slice churn by scheduling ~0.9s chunks only
+ * when buffered audio lead drops below ~0.95s ahead of the playhead.
+ */
+export function computeMp4SliceBounds(
+  winStartT: number,
+  clipEnd: number,
+  nowT: number,
+  playbackRate: number
+): { shouldDecode: boolean; sliceEndT: number } {
+  const rate = Math.max(1, playbackRate);
+  const minLeadSec = 0.95 * rate;
+  if (winStartT > nowT + minLeadSec) {
+    return { shouldDecode: false, sliceEndT: winStartT };
+  }
+  const chunkSec = 0.9 * rate;
+  return {
+    shouldDecode: true,
+    sliceEndT: Math.min(clipEnd, winStartT + chunkSec),
+  };
+}
+
+function getPlayableUrlKey(
+  asset: Asset,
+  quality: PreviewQualityMode,
+  cachedM4aPaths?: Map<string, string>
+): {
   key: string;
   path: string;
 } {
-  // Even if video preview is set to "original" on a WebM/MKV file, if an MP4 proxy
-  // exists for that video, streaming AAC from the proxy uses <2 MB RAM vs full decodeAudioData.
+  const m4aPath = cachedM4aPaths?.get(asset.hash);
+  if (m4aPath) {
+    return { key: `audm4a_${asset.hash}`, path: m4aPath };
+  }
   if (quality === "proxy" && asset.proxyPath && asset.proxyStatus === "ready") {
     return { key: `proxy_${asset.id}`, path: asset.proxyPath };
   }
@@ -350,6 +387,55 @@ export class AudioPlaybackEngine {
   private clipCursors = new Map<string, ClipAudioCursor>();
   private schedulingBusy = false;
   private playGeneration = 0;
+  private awaitingCtxResume = false;
+  private cachedM4aPaths = new Map<string, string>();
+  private inflightM4aHashes = new Set<string>();
+  private mp4DecodeFallbackUrls = new Set<string>();
+  private consecutiveEmptyDecodes = new Map<string, number>();
+
+  private syncSuspendedAnchorIfRunning(): void {
+    if (this.playing && this.awaitingCtxResume && this.ctx?.state === "running") {
+      const elapsedWallSec = Math.max(0, (performance.now() - this.anchorPerfMs) / 1000);
+      this.anchorTimelineSec = Math.max(
+        0,
+        this.anchorTimelineSec + elapsedWallSec * this.playbackRate
+      );
+      this.anchorAudioCtxTime = this.ctx.currentTime;
+      this.anchorPerfMs = performance.now();
+      this.awaitingCtxResume = false;
+    }
+  }
+
+  public registerCachedAudioPath(hash: string, m4aPath: string): void {
+    if (hash && m4aPath) {
+      this.cachedM4aPaths.set(hash, m4aPath);
+    }
+  }
+
+  public ensureAudioCacheForAsset(asset: Asset, force = false): void {
+    if (asset.type !== "video" || !asset.hasAudio || !asset.hash || !asset.path) return;
+    if (!force) {
+      const extLower = asset.path.split(".").pop()?.toLowerCase() ?? "";
+      const isDirectMp4 = extLower === "mp4" || extLower === "m4v" || extLower === "mov";
+      if (isDirectMp4 && !asset.isVfr) return;
+    }
+    if (this.cachedM4aPaths.has(asset.hash) || this.inflightM4aHashes.has(asset.hash)) return;
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+
+    this.inflightM4aHashes.add(asset.hash);
+    void preparePlayableAudioM4a(asset.path, asset.hash)
+      .then((m4aPath) => {
+        if (m4aPath) {
+          this.cachedM4aPaths.set(asset.hash, m4aPath);
+        }
+      })
+      .catch(() => {
+        // fallback cleanly to direct container stream
+      })
+      .finally(() => {
+        this.inflightM4aHashes.delete(asset.hash);
+      });
+  }
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
@@ -374,7 +460,10 @@ export class AudioPlaybackEngine {
       this.analyser = analyser;
     }
     if (this.ctx.state === "suspended") {
-      void this.ctx.resume();
+      this.awaitingCtxResume = true;
+      void this.ctx.resume().then(() => {
+        this.syncSuspendedAnchorIfRunning();
+      }).catch(() => {});
     }
     return this.ctx;
   }
@@ -400,6 +489,7 @@ export class AudioPlaybackEngine {
 
   public getMasterTimelineTime(): number {
     if (!this.playing) return this.anchorTimelineSec;
+    this.syncSuspendedAnchorIfRunning();
     if (this.playbackRate > 0 && this.ctx && this.ctx.state === "running") {
       const dt = Math.max(0, this.ctx.currentTime - this.anchorAudioCtxTime);
       return this.anchorTimelineSec + dt * this.playbackRate;
@@ -507,6 +597,7 @@ export class AudioPlaybackEngine {
     this.anchorTimelineSec = Math.max(0, timelineSec);
     this.anchorAudioCtxTime = ctx.currentTime;
     this.anchorPerfMs = performance.now();
+    this.awaitingCtxResume = ctx.state !== "running";
     this.playing = true;
     this.updateMix(project, masterVolume, quality);
 
@@ -589,7 +680,7 @@ export class AudioPlaybackEngine {
       const projDur = getProjectDuration(project);
       if (nowT >= projDur && projDur > 0) return;
 
-      const horizonT = nowT + 1.15 * Math.max(1, this.playbackRate);
+      const horizonT = nowT + 1.85 * Math.max(1, this.playbackRate);
       const assetsById = new Map(project.assets.map((a) => [a.id, a]));
       const desiredStreams = new Map<string, DesiredStreamTarget>();
 
@@ -609,6 +700,13 @@ export class AudioPlaybackEngine {
           if (!asset || (!asset.hasAudio && asset.type !== "audio")) continue;
           const clipEnd = clip.start + getClipTimelineDuration(clip);
           if (clipEnd <= nowT || clip.start >= horizonT) continue;
+
+          if (asset.type === "video") {
+            const extLower = asset.path.split(".").pop()?.toLowerCase() ?? "";
+            if (asset.isVfr || (extLower !== "mp4" && extLower !== "m4v" && extLower !== "mov")) {
+              this.ensureAudioCacheForAsset(asset);
+            }
+          }
 
           const clipKey = `${track.id}:${clip.id}`;
           let cursor = this.clipCursors.get(clipKey);
@@ -667,8 +765,7 @@ export class AudioPlaybackEngine {
             continue;
           }
 
-          const sliceEndT = Math.min(winEndT, winStartT + 0.65 * Math.max(1, this.playbackRate));
-          const { key, path } = getPlayableUrlKey(asset, this.quality);
+          const { key, path } = getPlayableUrlKey(asset, this.quality, this.cachedM4aPaths);
           let url: string;
           try {
             url = await sharedMp4Cache.getMediaUrl(key, path, getMediaPreviewUrl);
@@ -677,38 +774,82 @@ export class AudioPlaybackEngine {
           }
           if (gen !== this.playGeneration || !this.playing) return;
 
-          const mp4Idx = await sharedMp4Cache.getIndex(url);
+          const mp4Idx = this.mp4DecodeFallbackUrls.has(url)
+            ? null
+            : await sharedMp4Cache.getIndex(url);
           if (gen !== this.playGeneration || !this.playing) return;
 
-          if (mp4Idx && mp4Idx.audio) {
-            if (winEndT <= winStartT + 0.01) continue;
-            const src0 = clip.in + (winStartT - clip.start) * clip.speed;
-            const src1 = Math.min(clip.out, clip.in + (sliceEndT - clip.start) * clip.speed);
-            if (src1 <= src0 + 0.005) {
-              cursor.nextTimelineSec = sliceEndT;
-              continue;
-            }
-            const { buffer, actualEndSrcSec } = await decodeAacSampleSlice(
-              url,
-              mp4Idx.audio,
-              src0,
-              src1
+          let handledByMp4Decoder = false;
+          if (mp4Idx && mp4Idx.audio && !this.mp4DecodeFallbackUrls.has(url)) {
+            const slicePlan = computeMp4SliceBounds(
+              winStartT,
+              clipEnd,
+              nowT,
+              this.playbackRate
             );
-            if (gen !== this.playGeneration || !this.playing) return;
-            if (buffer && buffer.duration > 0.002) {
-              this.enqueueBufferNode(track.id, clip, buffer, winStartT, trackGain);
-              const coveredT = clip.start + (actualEndSrcSec - clip.in) / clip.speed;
-              cursor.nextTimelineSec = Math.max(sliceEndT, Math.min(clipEnd, coveredT));
+            if (!slicePlan.shouldDecode) {
+              handledByMp4Decoder = true;
+            } else if (slicePlan.sliceEndT <= winStartT + 0.01) {
+              handledByMp4Decoder = true;
             } else {
-              cursor.nextTimelineSec = sliceEndT;
+              const src0 = clip.in + (winStartT - clip.start) * clip.speed;
+              const src1 = Math.min(
+                clip.out,
+                clip.in + (slicePlan.sliceEndT - clip.start) * clip.speed
+              );
+              if (src1 <= src0 + 0.005) {
+                cursor.nextTimelineSec = slicePlan.sliceEndT;
+                handledByMp4Decoder = true;
+              } else {
+                const { buffer, actualEndSrcSec } = await decodeAacSampleSlice(
+                  url,
+                  mp4Idx.audio,
+                  src0,
+                  src1
+                );
+                if (gen !== this.playGeneration || !this.playing) return;
+                if (buffer && buffer.duration > 0.002) {
+                  this.consecutiveEmptyDecodes.delete(url);
+                  this.enqueueBufferNode(track.id, clip, buffer, winStartT, trackGain);
+                  const coveredT = clip.start + (actualEndSrcSec - clip.in) / clip.speed;
+                  cursor.nextTimelineSec = Math.min(
+                    clipEnd,
+                    Math.max(winStartT + 0.05, coveredT)
+                  );
+                  handledByMp4Decoder = true;
+                } else {
+                  const emptyStreak = (this.consecutiveEmptyDecodes.get(url) ?? 0) + 1;
+                  this.consecutiveEmptyDecodes.set(url, emptyStreak);
+                  // If WebCodecs AudioDecoder misses packets/edit-list offsets cleanly, seamlessly
+                  // fall back to native HTMLAudio streaming so audio never goes silent mid-video!
+                  if (emptyStreak >= 2 || src1 - src0 >= 0.25) {
+                    this.mp4DecodeFallbackUrls.add(url);
+                    if (asset.type === "video") {
+                      this.ensureAudioCacheForAsset(asset, true);
+                    }
+                    handledByMp4Decoder = false;
+                  } else {
+                    cursor.nextTimelineSec = slicePlan.sliceEndT;
+                    handledByMp4Decoder = true;
+                  }
+                }
+              }
             }
-          } else if (asset.type === "video") {
-            // Stream non-MP4 video audio (e.g. WebM Opus/Vorbis) via shared per-track HTMLAudioElement.
-            // Reusing the pool key per (trackId, url) keeps split cuts gapless and avoids false pauses.
+          }
+
+          if (handledByMp4Decoder) {
+            continue;
+          }
+
+          if (asset.type === "video" || this.mp4DecodeFallbackUrls.has(url)) {
+            // Stream non-MP4 video audio (e.g. WebM Opus/Vorbis) or fallback MP4 via shared per-track HTMLAudioElement.
+            // Uses `?role=audio` to avoid Chromium HTTP cache lock contention against `<video>`.
+            const streamUrl = withAudioRoleParam(url);
             const poolKey = `${track.id}::${url}`;
-            const entry = this.getOrCreateStreamEntry(poolKey, url, track.id, trackGain);
-            if (entry && shouldActivateStreamingClip(clip.start, clipEnd, nowT)) {
+            const entry = this.getOrCreateStreamEntry(poolKey, streamUrl, track.id, trackGain);
+            if (entry && !entry.hasError && shouldActivateStreamingClip(clip.start, clipEnd, nowT)) {
               const liveNow = this.getMasterTimelineTime();
+              cursor.nextTimelineSec = Math.max(cursor.nextTimelineSec, liveNow);
               const expectedSrcSec = Math.max(
                 0,
                 Math.min(clip.out, clip.in + Math.max(0, liveNow - clip.start) * clip.speed)
@@ -922,24 +1063,38 @@ export class AudioPlaybackEngine {
   }
 
   private issueStreamSeek(entry: StreamAudioEntry, targetSrcSec: number): void {
+    const dur = entry.el.duration;
+    const clampedTarget =
+      Number.isFinite(dur) && dur > 0
+        ? Math.max(0, Math.min(dur - 0.04, targetSrcSec))
+        : Math.max(0, targetSrcSec);
+
     entry.seekInFlight = true;
-    const onSeeked = () => {
+    const clearSeek = () => {
       entry.seekInFlight = false;
       entry.seekCooldownUntilMs = performance.now() + 1400;
-      if (entry.shouldBePlaying && entry.el.paused) {
+      entry.lastObservedSrcSec = entry.el.currentTime;
+      entry.lastProgressWallMs = performance.now();
+    };
+    const onSeeked = () => {
+      clearSeek();
+      if (entry.shouldBePlaying && entry.el.paused && !entry.el.ended) {
         void entry.el.play().catch(() => {});
       }
     };
     entry.el.addEventListener("seeked", onSeeked, { once: true });
+    entry.el.addEventListener("abort", clearSeek, { once: true });
     window.setTimeout(() => {
-      if (entry.seekInFlight && !entry.el.seeking) {
-        entry.seekInFlight = false;
+      if (entry.seekInFlight) {
+        entry.el.removeEventListener("seeked", onSeeked);
+        entry.el.removeEventListener("abort", clearSeek);
+        clearSeek();
       }
-    }, 2500);
+    }, 1200);
     try {
-      entry.el.currentTime = targetSrcSec;
+      entry.el.currentTime = clampedTarget;
     } catch {
-      entry.seekInFlight = false;
+      clearSeek();
     }
   }
 
@@ -978,12 +1133,34 @@ export class AudioPlaybackEngine {
       (entry.el as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
       entry.clipGain.gain.setTargetAtTime(target.volume, ctx.currentTime, 0.015);
 
+      const dur = entry.el.duration;
+      const clampedTarget =
+        Number.isFinite(dur) && dur > 0
+          ? Math.max(0, Math.min(dur - 0.04, target.expectedSrcSec))
+          : target.expectedSrcSec;
+
       if (entry.el.readyState === 0) {
-        entry.pendingSeekSrc = target.expectedSrcSec;
+        entry.pendingSeekSrc = clampedTarget;
+        entry.lastProgressWallMs = nowMs;
       } else if (!entry.el.seeking && !entry.seekInFlight) {
+        if (Math.abs(entry.el.currentTime - entry.lastObservedSrcSec) > 0.01) {
+          entry.lastObservedSrcSec = entry.el.currentTime;
+          entry.lastProgressWallMs = nowMs;
+        } else if (
+          !entry.el.paused &&
+          !entry.el.ended &&
+          nowMs - entry.lastProgressWallMs > 900
+        ) {
+          // Break silent mid-stream demuxer stalls cleanly
+          entry.lastProgressWallMs = nowMs;
+          this.issueStreamSeek(entry, clampedTarget);
+          void entry.el.play().catch(() => {});
+          continue;
+        }
+
         const plan = computeStreamSyncPlan({
           currentSrcSec: entry.el.currentTime,
-          targetSrcSec: target.expectedSrcSec,
+          targetSrcSec: clampedTarget,
           baseRate: target.effRate,
           clipChanged,
           nowMs,
@@ -993,11 +1170,19 @@ export class AudioPlaybackEngine {
           entry.el.playbackRate = plan.playbackRate;
         }
         if (plan.shouldSeek) {
-          this.issueStreamSeek(entry, target.expectedSrcSec);
+          this.issueStreamSeek(entry, clampedTarget);
         }
       }
 
-      if (entry.el.paused && entry.el.readyState >= 1 && !entry.el.seeking) {
+      if (
+        (entry.el.paused || entry.el.ended) &&
+        entry.el.readyState >= 1 &&
+        !entry.el.seeking &&
+        !entry.seekInFlight
+      ) {
+        if (entry.el.ended && Math.abs(entry.el.currentTime - clampedTarget) > 0.25) {
+          this.issueStreamSeek(entry, clampedTarget);
+        }
         void entry.el.play().catch(() => {});
       }
     }
@@ -1012,6 +1197,19 @@ export class AudioPlaybackEngine {
     if (typeof Audio === "undefined") return null;
     const ctx = this.ensureContext();
     let entry = this.streamPool.get(poolKey);
+    if (entry?.hasError) {
+      try {
+        entry.el.pause();
+        entry.el.removeAttribute("src");
+        entry.el.load();
+        entry.source.disconnect();
+        entry.clipGain.disconnect();
+      } catch {
+        // ignore cleanup errors
+      }
+      this.streamPool.delete(poolKey);
+      entry = undefined;
+    }
     if (!entry) {
       const el = new Audio();
       el.crossOrigin = "anonymous";
@@ -1032,6 +1230,9 @@ export class AudioPlaybackEngine {
         pendingSeekSrc: null,
         seekInFlight: false,
         seekCooldownUntilMs: 0,
+        lastObservedSrcSec: 0,
+        lastProgressWallMs: performance.now(),
+        hasError: false,
       };
       el.addEventListener("loadedmetadata", () => {
         if (created.pendingSeekSrc !== null) {
@@ -1047,6 +1248,10 @@ export class AudioPlaybackEngine {
         if (created.shouldBePlaying && el.paused && !el.seeking) {
           void el.play().catch(() => {});
         }
+      });
+      el.addEventListener("error", () => {
+        created.hasError = true;
+        created.seekInFlight = false;
       });
       entry = created;
       this.streamPool.set(poolKey, entry);
